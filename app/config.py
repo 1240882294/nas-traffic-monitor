@@ -70,6 +70,17 @@ REFRESH_SECONDS = _env_float("REFRESH_SECONDS", 2.0)
 # 宿主机把 `iptables -j LOG` 的输出写入文件后挂载进来，可精确识别“被防火墙丢弃”的包
 IPTABLES_LOG = _env("IPTABLES_LOG", "/var/log/iptables.log")
 
+# ---- IP 归属地 ------------------------------------------------------------
+# 总开关；关闭后界面不再显示归属地，也不再产生任何查询
+GEO_ENABLED = _env_bool("GEO_ENABLED", True)
+# 指定 ip2region xdb 文件（或所在目录）；留空则自动在 /data、/opt/geo 下查找
+GEO_DB_PATH = _env("GEO_DB_PATH", "")
+# 找不到离线库时自动下载（约 11 MB，写入数据库同目录，只需一次）
+GEO_AUTO_DOWNLOAD = _env_bool("GEO_AUTO_DOWNLOAD", True)
+# 离线库未收录的公网 IP，是否调用在线接口补查（ip-api.com，批量 100 个/次）
+GEO_ONLINE = _env_bool("GEO_ONLINE", True)
+GEO_ONLINE_TIMEOUT = _env_float("GEO_ONLINE_TIMEOUT", 3.0)
+
 # ---- 演示模式 ------------------------------------------------------------
 # 首次启动且数据库为空时写入一批演示数据，方便先看界面；正式使用请保持 0
 SEED_DEMO = _env_bool("SEED_DEMO", False)

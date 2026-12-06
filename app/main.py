@@ -39,7 +39,7 @@ async def lifespan(app: FastAPI):
         service.stop()
 
 
-app = FastAPI(title="NAS 流量哨兵", version="1.0.0", lifespan=lifespan,
+app = FastAPI(title="NAS 流量哨兵", version="1.1.0", lifespan=lifespan,
               docs_url="/api/docs", openapi_url="/api/openapi.json")
 
 
@@ -112,7 +112,31 @@ def meta(request: Request):
         "ranges": list(RANGES.keys()),
         "proto_labels": PROTO_LABEL,
         "status_labels": STATUS_LABEL,
+        "geo": s.geo.status(),
     }
+
+
+def _with_geo(service: Service, flows=None, blocked=None, tops=()) -> dict[str, dict]:
+    """给连接/拦截/排行补上归属地字段。"""
+    ips: set[str] = set()
+    for f in flows or ():
+        ips.add(f.get("client_ip"))
+        ips.add(f.get("server_ip"))
+    for b in blocked or ():
+        ips.add(b.get("src_ip"))
+    for group in tops:
+        for item in group or ():
+            ips.add(item.get("ip"))
+    geo = service.geo_map(ips)
+    for f in flows or ():
+        f["client_geo"] = geo.get(f.get("client_ip") or "") or {}
+        f["server_geo"] = geo.get(f.get("server_ip") or "") or {}
+    for b in blocked or ():
+        b["geo"] = geo.get(b.get("src_ip") or "") or {}
+    for group in tops:
+        for item in group or ():
+            item["geo"] = geo.get(item.get("ip") or "") or {}
+    return geo
 
 
 @app.get("/api/dashboard")
@@ -163,6 +187,9 @@ def dashboard(
     top_blocked = [] if scope == "lan" else s.store.top_blocked(blocked_since)
     blocked = (s.store.query_blocked(blocked_since, limit=120, query=q)
                if tab == "blocked" and scope != "lan" else [])
+    top_src = s.store.top_talkers(since, "src", scope=scope)
+    top_dst = s.store.top_talkers(since, "dst", scope=scope)
+    _with_geo(s, flows=flows, blocked=blocked, tops=(top_src, top_dst, top_blocked))
 
     return {
         "node": s.hostname,
@@ -199,11 +226,12 @@ def dashboard(
         },
         "proto_split": s.store.proto_split(since, scope),
         "series": points,
-        "top_src": s.store.top_talkers(since, "src", scope=scope),
-        "top_dst": s.store.top_talkers(since, "dst", scope=scope),
+        "top_src": top_src,
+        "top_dst": top_dst,
         "top_blocked": top_blocked,
         "flows": flows,
         "blocked": blocked,
+        "geo": s.geo.status(),
         "window": {"since": since, "until": now},
     }
 
@@ -214,8 +242,10 @@ def api_flows(request: Request, rng: str = Query("1h", alias="range"),
               scope: str = "all", q: str = "", limit: int = 200, order: str = "last"):
     s = svc(request)
     since = time.time() - RANGES.get(rng, 3600)
-    return {"flows": s.store.query_flows(since, direction, proto, status, q,
-                                         limit, order, scope)}
+    flows = s.store.query_flows(since, direction, proto, status, q,
+                                limit, order, scope)
+    _with_geo(s, flows=flows)
+    return {"flows": flows, "geo": s.geo.status()}
 
 
 @app.get("/api/blocked")
@@ -223,7 +253,9 @@ def api_blocked(request: Request, rng: str = Query("24h", alias="range"),
                 q: str = "", limit: int = 200):
     s = svc(request)
     since = time.time() - RANGES.get(rng, 86400)
-    return {"blocked": s.store.query_blocked(since, limit, q)}
+    blocked = s.store.query_blocked(since, limit=limit, query=q)
+    _with_geo(s, blocked=blocked)
+    return {"blocked": blocked}
 
 
 @app.get("/api/export.csv")
@@ -235,25 +267,32 @@ def export_csv(request: Request, rng: str = Query("24h", alias="range"),
     buf.write("\ufeff")
     writer = csv.writer(buf)
     if tab == "blocked":
-        writer.writerow(["最后尝试时间", "首次尝试时间", "次数", "来源IP", "来源端口",
-                         "目标端口", "协议", "服务", "原因"])
-        for ev in s.store.query_blocked(since, limit=5000):
+        writer.writerow(["最后尝试时间", "首次尝试时间", "次数", "来源IP", "来源归属地",
+                         "来源端口", "目标端口", "协议", "服务", "原因"])
+        rows = s.store.query_blocked(since, limit=5000)
+        _with_geo(s, blocked=rows)
+        for ev in rows:
             writer.writerow([
                 datetime.fromtimestamp(ev["ts"]).strftime("%Y-%m-%d %H:%M:%S"),
                 datetime.fromtimestamp(ev["first_ts"]).strftime("%Y-%m-%d %H:%M:%S"),
-                ev["hits"], ev["src_ip"], ev["src_port"], ev["dst_port"],
+                ev["hits"], ev["src_ip"], (ev.get("geo") or {}).get("label", ""),
+                ev["src_port"], ev["dst_port"],
                 ev["proto"], ev["service"] or "", ev["reason"] or "",
             ])
     else:
-        writer.writerow(["方向", "作用域", "客户端IP", "客户端端口", "服务端IP", "服务端端口",
+        writer.writerow(["方向", "作用域", "客户端IP", "客户端端口", "客户端归属地",
+                         "服务端IP", "服务端端口", "服务端归属地",
                          "协议", "服务", "状态", "流入字节", "流出字节", "总字节",
                          "包数", "首次时间", "最后时间", "持续秒"])
-        for f in s.store.query_flows(since, direction=direction, limit=5000,
-                                     order="last", scope=scope):
+        rows = s.store.query_flows(since, direction=direction, limit=5000,
+                                   order="last", scope=scope)
+        _with_geo(s, flows=rows)
+        for f in rows:
             writer.writerow([
                 "入站" if f["direction"] == "inbound" else "出站",
                 "内网" if f["scope"] == "lan" else "公网",
-                f["client_ip"], f["client_port"], f["server_ip"], f["server_port"],
+                f["client_ip"], f["client_port"], (f.get("client_geo") or {}).get("label", ""),
+                f["server_ip"], f["server_port"], (f.get("server_geo") or {}).get("label", ""),
                 f["proto"].upper(), f["service"] or "", STATUS_LABEL.get(f["status"], f["status"]),
                 f["bytes_in"], f["bytes_out"], f["bytes_total"], f["pkts_in"] + f["pkts_out"],
                 datetime.fromtimestamp(f["first_seen"]).strftime("%Y-%m-%d %H:%M:%S"),

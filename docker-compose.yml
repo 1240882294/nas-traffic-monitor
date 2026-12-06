@@ -35,6 +35,12 @@ services:
       SEED_DEMO: ${SEED_DEMO:-0}
       # 可选：宿主机 iptables LOG 文件，用于精确识别被丢弃的访问
       IPTABLES_LOG: /var/log/iptables.log
+      # IP 归属地：镜像已内置 ip2region 离线库，无需联网即可解析
+      GEO_ENABLED: ${GEO_ENABLED:-1}
+      # 离线库缺失时自动下载（约 11 MB，写入 /data，仅一次）
+      GEO_AUTO_DOWNLOAD: ${GEO_AUTO_DOWNLOAD:-1}
+      # 离线库未收录的公网 IP 是否在线补查；介意隐私可设为 0
+      GEO_ONLINE: ${GEO_ONLINE:-1}
 
     volumes:
       # 数据目录，群晖可改成 /volume1/docker/nas-traffic-monitor/data

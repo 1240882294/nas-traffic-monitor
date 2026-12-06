@@ -19,6 +19,10 @@ RUN pip install --no-cache-dir -i ${PIP_INDEX_URL} -r requirements.txt
 COPY app ./app
 COPY scripts ./scripts
 
+# 预置 IP 归属地离线库（ip2region，约 11 MB）。
+# 下载失败不影响构建：容器启动后会在 /data 下自动重试，或改用在线补查。
+RUN python scripts/fetch_geoip.py --dir /opt/geo || echo "warn: 归属地离线库未预置，运行时将自动下载"
+
 RUN mkdir -p /data
 
 # 抓包需要 CAP_NET_RAW，容器内以 root 运行以打开原始套接字

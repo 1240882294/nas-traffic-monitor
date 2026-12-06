@@ -61,6 +61,18 @@ CREATE TABLE IF NOT EXISTS series (
 CREATE INDEX IF NOT EXISTS idx_series_bucket ON series(bucket);
 
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+
+CREATE TABLE IF NOT EXISTS geo (
+    ip       TEXT PRIMARY KEY,
+    label    TEXT,
+    country  TEXT,
+    province TEXT,
+    city     TEXT,
+    isp      TEXT,
+    kind     TEXT,
+    source   TEXT,
+    updated  REAL
+);
 """
 
 FLOW_COLUMNS = ("key", "proto", "client_ip", "client_port", "server_ip", "server_port",
@@ -348,6 +360,47 @@ class Store:
             d["share"] = round((d["hits"] or 0) / total * 100, 1)
             out.append(d)
         return out
+
+    # -------------------------------------------------------------- 归属地缓存
+    def get_geo(self, ips) -> dict[str, dict]:
+        ips = [ip for ip in dict.fromkeys(ips) if ip]
+        if not ips:
+            return {}
+        out: dict[str, dict] = {}
+        with self.lock:
+            for i in range(0, len(ips), 400):
+                chunk = ips[i:i + 400]
+                marks = ",".join("?" * len(chunk))
+                rows = self.conn.execute(
+                    f"SELECT ip, label, country, province, city, isp, kind, source "
+                    f"FROM geo WHERE ip IN ({marks})", chunk).fetchall()
+                for row in rows:
+                    out[row["ip"]] = dict(row)
+        return out
+
+    def put_geo(self, items) -> None:
+        rows = []
+        now = time.time()
+        for item in items:
+            if not item or not item.get("ip") or not item.get("label"):
+                continue
+            rows.append((item["ip"], item["label"], item.get("country", ""),
+                         item.get("province", ""), item.get("city", ""),
+                         item.get("isp", ""), item.get("kind", "public"),
+                         item.get("source", ""), now))
+        if not rows:
+            return
+        with self.lock:
+            self.conn.executemany(
+                """INSERT INTO geo (ip, label, country, province, city, isp, kind, source, updated)
+                   VALUES (?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(ip) DO UPDATE SET
+                     label=excluded.label, country=excluded.country,
+                     province=excluded.province, city=excluded.city, isp=excluded.isp,
+                     kind=excluded.kind, source=excluded.source, updated=excluded.updated""",
+                rows,
+            )
+            self.conn.commit()
 
     # ------------------------------------------------------------------ 维护
     def prune(self, now: float | None = None) -> None:

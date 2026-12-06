@@ -86,10 +86,18 @@ function esc(s) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-function ipCell(ip, port) {
-  const tag = `<span class="ip-tag ${isLan(ip) ? 'lan' : 'wan'}">${isLan(ip) ? '内网' : '公网'}</span>`;
+function ipCell(ip, port, geo) {
+  const lan = isLan(ip);
+  const tag = `<span class="ip-tag ${lan ? 'lan' : 'wan'}">${lan ? '内网' : '公网'}</span>`;
   const p = port === null || port === undefined || port === 0 ? '' : `<span class="port">:${port}</span>`;
-  return `<span class="ip clickable" data-ip="${esc(ip)}">${esc(ip)}${p}</span>${tag}`;
+  return `<span class="ip-block"><span class="ip-line"><span class="ip clickable" data-ip="${esc(ip)}">${esc(ip)}${p}</span>${tag}</span>${geoLine(geo)}</span>`;
+}
+
+/* 归属地：内网地址已有「内网」标签，不再重复显示 */
+function geoLine(geo, extraClass) {
+  if (!geo || !geo.label || geo.kind === 'private') return '';
+  const cls = 'ip-geo' + (extraClass ? ' ' + extraClass : '');
+  return `<span class="${cls}" title="归属地：${esc(geo.label)}${geo.source === 'online' ? '（在线补查）' : ''}">${esc(geo.label)}</span>`;
 }
 
 function splitPoint(p) {
@@ -188,6 +196,7 @@ function render(d) {
   renderBars('#topDst', d.top_dst || [], '出站', (it) => `${it.conns || 0} 个连接`);
   renderBlockedBars(d.top_blocked || []);
   renderCapture(d);
+  renderGeo(d.geo);
   renderSpark(d.series || []);
   renderTable(d);
   $('#blockedCount').textContent = fmtNum(s.blocked_24h);
@@ -405,8 +414,8 @@ function renderBars(sel, items, kind, subFn) {
     return `<div class="bar-item">
       <div class="bar-top">
         <span class="bar-ip" data-ip="${esc(it.ip)}">${esc(it.ip)}</span>
-        <span class="bar-sub">${subFn(it)}</span>
         <span class="bar-val">${fmtBytes(it.bytes)}</span>
+        <span class="bar-meta">${geoLine(it.geo)}<span class="bar-sub">${subFn(it)}</span></span>
       </div>
       <div class="bar-track"><div class="bar-fill" style="width:${w.toFixed(1)}%"></div></div>
     </div>`;
@@ -425,8 +434,8 @@ function renderBlockedBars(items) {
     return `<div class="bar-item">
       <div class="bar-top">
         <span class="bar-ip" data-ip="${esc(it.ip)}">${esc(it.ip)}</span>
-        <span class="bar-sub">${it.ports || 0} 个端口</span>
         <span class="bar-val">${fmtNum(it.hits)} 次</span>
+        <span class="bar-meta">${geoLine(it.geo)}<span class="bar-sub">${it.ports || 0} 个端口</span></span>
       </div>
       <div class="bar-track"><div class="bar-fill bad" style="width:${w.toFixed(1)}%"></div></div>
     </div>`;
@@ -454,6 +463,29 @@ function renderCapture(d) {
 }
 
 /* ------------------------------------------------------------------ table */
+function renderGeo(geo) {
+  const el = $('#capGeo');
+  if (!el) return;
+  if (!geo || geo.enabled === false) {
+    el.textContent = '已关闭';
+    el.title = 'GEO_ENABLED=0';
+    return;
+  }
+  if (geo.ready) {
+    const mb = ((geo.size || 0) / 1048576).toFixed(1);
+    const ver = (geo.db.match(/v\d+/) || [''])[0];
+    el.textContent = `${ver || '离线库'} · ${mb} MB`;
+  } else if (geo.downloading) {
+    el.textContent = '正在下载…';
+  } else if (geo.online) {
+    el.textContent = '离线库缺失 · 在线补查';
+  } else {
+    el.textContent = '未加载';
+  }
+  el.title = [geo.path, geo.error, geo.created ? `数据日期 ${geo.created}` : '']
+    .filter(Boolean).join(' · ');
+}
+
 const FLOW_HEAD = `<tr>
   <th>方向</th><th>访问方</th><th>目标</th><th>协议</th><th>服务</th>
   <th>状态</th><th class="num">↓ 流入</th><th class="num">↑ 流出</th>
@@ -485,7 +517,7 @@ function renderTable(d) {
     } else {
       body.innerHTML = rows.map((b) => `<tr>
         <td class="mono-time">${fmtDateTime(b.ts)}</td>
-        <td>${ipCell(b.src_ip, b.src_port)}</td>
+        <td>${ipCell(b.src_ip, b.src_port, b.geo)}</td>
         <td class="port-cell">${b.dst_port}</td>
         <td><span class="proto ${esc(b.proto)}">${esc((b.proto || '').toUpperCase())}</span></td>
         <td><span class="svc">${esc(b.service || '未知')}</span></td>
@@ -509,8 +541,8 @@ function renderTable(d) {
       const outCls = f.bytes_out ? 'num out' : 'num zero';
       return `<tr>
         <td><span class="dir ${dir.cls}">${dir.text}</span></td>
-        <td>${ipCell(f.client_ip, f.client_port)}</td>
-        <td><span class="arrow">→</span> ${ipCell(f.server_ip, f.server_port)}</td>
+        <td>${ipCell(f.client_ip, f.client_port, f.client_geo)}</td>
+        <td><span class="arrow">→</span> ${ipCell(f.server_ip, f.server_port, f.server_geo)}</td>
         <td><span class="proto ${esc(f.proto)}">${esc((f.proto || '').toUpperCase())}</span></td>
         <td><span class="svc">${esc(f.service || '未知端口')}</span></td>
         <td><span class="status ${esc(statusCls)}"><i></i>${esc(STATUS_TEXT[f.status] || f.status_label || f.status)}</span></td>

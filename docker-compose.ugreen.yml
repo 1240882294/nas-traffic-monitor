@@ -1,0 +1,79 @@
+# ============================================================
+# NAS 流量哨兵 —— Docker Compose（绿联云 / 群晖 / 威联通 / unRAID / 普通 Linux 通用）
+#
+# ★ 全文件只有一行需要按你的机器修改 ★
+#     volumes 里的  /volume1/docker/monitor/data
+#     把它换成你 NAS 上实际的数据目录；冒号右边的 /data 千万不要改。
+#
+#   绿联云        /volume1/docker/monitor/data
+#   群晖          /volume1/docker/nas-traffic-monitor/data
+#   威联通        /share/Container/nas-traffic-monitor/data
+#   unRAID        /mnt/user/appdata/nas-traffic-monitor/data
+#   普通 Linux    /opt/nas-traffic-monitor/data
+# ============================================================
+
+services:
+  nas-traffic-monitor:
+    # 镜像由 GitHub Actions 构建，amd64 / arm64 双架构
+    image: ghcr.io/1240882294/nas-traffic-monitor:latest
+    container_name: nas-traffic-monitor
+    restart: unless-stopped
+
+    # 必须 host 网络：bridge 模式下只能抓到容器自己的流量
+    network_mode: host
+
+    # NET_RAW 用于原始套接字抓包，NET_ADMIN 用于读取网卡信息
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+
+    environment:
+      TZ: Asia/Shanghai
+      # auto = 自动挑选带 IPv4 的物理网卡；抓不到流量时改成 eth0 / eth1
+      CAPTURE_IFACES: "auto"
+      # Web 看板端口（host 网络下即 NAS 本机端口）
+      PORT: "8787"
+      # 容器内数据库路径，与下面 volumes 的右侧 /data 对应，不要单独改
+      DB_PATH: /data/traffic.db
+      # 额外视为“内网”的网段（VPN、旁路镜像口），多个用逗号分隔；不需要就留空
+      EXTRA_LOCAL_NETS: ""
+      # 连接明细保留天数
+      RETENTION_DAYS: "7"
+      # 1 = 首次启动写入演示数据，仅用于预览界面；正式使用保持 0
+      SEED_DEMO: "0"
+      # 可选：宿主机 iptables 日志，用于精确识别被防火墙丢弃的访问
+      IPTABLES_LOG: /var/log/iptables.log
+      # ---- IP 归属地 ----
+      # 1 = 在界面上显示每个 IP 的省市与运营商
+      GEO_ENABLED: "1"
+      # 1 = 离线库缺失时自动下载到 /data（约 11 MB，只下一次）；内网环境可设 0
+      GEO_AUTO_DOWNLOAD: "1"
+      # 1 = 离线库没收录的公网 IP 走在线补查；介意 IP 外发可设 0（IPv6 归属地依赖此项）
+      GEO_ONLINE: "1"
+      # 指定离线库路径，一般不用填；留空自动查找 /data、/opt/geo
+      GEO_DB_PATH: ""
+
+    volumes:
+      # ★★★ 这一行就是需要修改的地方：冒号左边换成你的目录，右边保持 /data ★★★
+      - /volume1/docker/monitor/data:/data
+      # 若已在 NAS 上配置 iptables 日志，取消下一行注释
+      # - /var/log/iptables.log:/var/log/iptables.log:ro
+
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 8192
+
+    # 限制日志体积，避免长期运行占满系统盘
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3

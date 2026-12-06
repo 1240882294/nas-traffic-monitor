@@ -185,6 +185,37 @@ def test_iptables_log():
     check("忽略非拦截日志", parse_line("foo SRC=1.2.3.4 DPT=80 PROTO=TCP ACCEPT") is None)
 
 
+def test_geo():
+    print("\n[8] IP 归属地")
+    from app.geoip import GeoResolver, db_candidates, format_region
+
+    cn = format_region("114.114.114.114", "中国|江苏省|南京市|南京新锋信息|CN")
+    check("国内标签去掉行政后缀", cn["label"] == "江苏 南京 · 南京新锋信息", cn["label"])
+    check("国内标记为公网", cn["kind"] == "public", cn["kind"])
+    us = format_region("8.8.8.8", "United States|Louisiana|Monroe|Level 3 Parent, LLC|US")
+    check("国外标签翻译国家名", us["label"].startswith("美国 Monroe"), us["label"])
+    de = format_region("51.15.228.9", "Germany|State of Berlin|0|0|DE")
+    check("没有城市时用州兜底", de["label"] == "德国 Berlin", de["label"])
+    unknown = format_region("1.1.1.1", "0|0|0|0|0")
+    check("空记录返回未知", unknown["kind"] == "unknown", str(unknown))
+
+    r = GeoResolver()
+    for ip, want in (("192.168.1.10", "局域网"), ("127.0.0.1", "本机"),
+                     ("169.254.1.1", "链路本地"), ("100.64.0.1", "运营商内网")):
+        item = r.lookup(ip)
+        check(f"{ip} 判定为{want}", item["kind"] == "private" and item["label"] == want,
+              f"{item['kind']}/{item['label']}")
+
+    db = next((p for p in db_candidates() if os.path.isfile(p)), "")
+    if not db:
+        print("  · 跳过离线库查询（未找到 xdb，可用 scripts/fetch_geoip.py 下载）")
+        return
+    r.start()
+    item = r.lookup("223.5.5.5")
+    check("离线库可查询公网 IP", item["kind"] == "public" and "阿里" in item["label"], str(item))
+    check("离线库状态可读", r.status()["ready"] and r.status()["size"] > 0, str(r.status()))
+
+
 if __name__ == "__main__":
     test_parse()
     test_handshake()
@@ -193,5 +224,6 @@ if __name__ == "__main__":
     test_scope()
     test_series()
     test_iptables_log()
+    test_geo()
     print(f"\n结果：{PASS} 通过，{FAIL} 失败")
     sys.exit(1 if FAIL else 0)

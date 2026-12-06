@@ -9,6 +9,7 @@ import time
 from . import config as cfg
 from .capture import Sniffer
 from .flows import FlowTable
+from .geoip import GeoResolver
 from .logwatch import LogWatcher
 from .netinfo import LocalNetworks
 from .storage import Store
@@ -28,6 +29,7 @@ class Service:
         self.ifaces = ifaces
         self.sniffer = Sniffer(ifaces, self.table, self.local)
         self.logwatch = LogWatcher(cfg.IPTABLES_LOG, self.store.add_blocked, self.local.is_local)
+        self.geo = GeoResolver(on_result=self._geo_persist)
         self.started_at = time.time()
         self.hostname = cfg.NODE_NAME or socket.gethostname()
         self._stop = threading.Event()
@@ -40,6 +42,7 @@ class Service:
             if seed_if_empty(self.store):
                 log.info("已写入演示数据（SEED_DEMO=1）")
         self._prime_history()
+        self.geo.start()
         self.sniffer.start()
         self.logwatch.start()
         self._spawn(self._flush_loop, "flusher")
@@ -96,9 +99,37 @@ class Service:
         except Exception as exc:
             log.warning("flush failed: %s", exc)
 
+    # -------------------------------------------------------------- 归属地
+    def _geo_persist(self, item: dict) -> None:
+        try:
+            self.store.put_geo([item])
+        except Exception as exc:
+            log.debug("geo cache write failed: %s", exc)
+
+    def geo_map(self, ips) -> dict[str, dict]:
+        """批量取归属地：内存 → SQLite → 离线库/在线补查。解析不到的先不返回。"""
+        ips = {str(i) for i in ips if i}
+        if not ips or not self.geo.enabled:
+            return {}
+        out = self.geo.get_many(ips)
+        missing = ips - out.keys()
+        if missing:
+            cached = self.store.get_geo(missing)
+            for item in cached.values():
+                self.geo.remember(item)
+            out.update(cached)
+            missing -= cached.keys()
+        if missing:
+            fresh = self.geo.resolve_many(missing)
+            if fresh:
+                self.store.put_geo(list(fresh.values()))
+                out.update(fresh)
+        return out
+
     def stop(self) -> None:
         self._stop.set()
         self.sniffer.stop()
         self.logwatch.stop()
+        self.geo.stop()
         self.flush_now()
         self.store.close()
