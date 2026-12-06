@@ -1,0 +1,676 @@
+'use strict';
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+const state = {
+  range: '15m',
+  tab: 'all',
+  proto: 'all',
+  scope: 'all',
+  sort: 'last',
+  q: '',
+  paused: false,
+  data: null,
+  meta: null,
+  hover: -1,
+  loading: false,
+};
+
+const RANGE_LABEL = { '15m': '近 15 分钟', '1h': '近 1 小时', '6h': '近 6 小时', '24h': '近 24 小时' };
+const SCOPE_LABEL = { all: '全部网络', lan: '仅内网', wan: '仅公网' };
+const PROTO_COLOR = { tcp: '#38bdf8', udp: '#a78bfa', icmp: '#fbbf24', other: '#64748b' };
+const STATUS_TEXT = {
+  active: '传输中', pending: '握手中', established: '已建立', closed: '已结束',
+  reset: '被重置', refused: '被拒绝', blocked: '被拦截', timeout: '连接超时', 'no-reply': '无响应',
+};
+
+/* ------------------------------------------------------------------ utils */
+function fmtBytes(n, digits) {
+  n = Number(n) || 0;
+  if (n < 1) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  const d = digits === undefined ? (n < 10 ? 2 : n < 100 ? 1 : 0) : digits;
+  return n.toFixed(i === 0 ? 0 : d) + ' ' + units[i];
+}
+
+function fmtRate(bps) { return fmtBytes(bps, 1) + '/s'; }
+function fmtNum(n) { return (Number(n) || 0).toLocaleString('zh-CN'); }
+
+function fmtClock(ts) {
+  const d = new Date(ts * 1000);
+  const p = (x) => String(x).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function fmtDateTime(ts) {
+  const d = new Date(ts * 1000);
+  const p = (x) => String(x).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function relTime(ts) {
+  const diff = Date.now() / 1000 - ts;
+  if (diff < 3) return '刚刚';
+  if (diff < 60) return `${Math.floor(diff)} 秒前`;
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  return `${Math.floor(diff / 86400)} 天前`;
+}
+
+function fmtDuration(sec) {
+  sec = Math.max(0, Number(sec) || 0);
+  if (sec < 60) return `${Math.round(sec)} 秒`;
+  if (sec < 3600) return `${Math.floor(sec / 60)} 分 ${Math.round(sec % 60)} 秒`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时 ${Math.floor((sec % 3600) / 60)} 分`;
+  return `${Math.floor(sec / 86400)} 天 ${Math.floor((sec % 86400) / 3600)} 小时`;
+}
+
+function isLan(ip) {
+  if (!ip) return false;
+  if (ip.includes(':')) return /^(fc|fd|fe80|::1)/i.test(ip) || ip === '::1';
+  const p = ip.split('.').map(Number);
+  if (p.length !== 4) return false;
+  return p[0] === 10 || p[0] === 127 ||
+    (p[0] === 192 && p[1] === 168) ||
+    (p[0] === 172 && p[1] >= 16 && p[1] <= 31) ||
+    (p[0] === 169 && p[1] === 254) ||
+    (p[0] === 100 && p[1] >= 64 && p[1] <= 127);
+}
+
+function esc(s) {
+  return String(s === null || s === undefined ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function ipCell(ip, port) {
+  const tag = `<span class="ip-tag ${isLan(ip) ? 'lan' : 'wan'}">${isLan(ip) ? '内网' : '公网'}</span>`;
+  const p = port === null || port === undefined || port === 0 ? '' : `<span class="port">:${port}</span>`;
+  return `<span class="ip clickable" data-ip="${esc(ip)}">${esc(ip)}${p}</span>${tag}`;
+}
+
+function splitPoint(p) {
+  const inbound = p.inbound || 0, outbound = p.outbound || 0;
+  const lanIn = p.lan_in || 0, lanOut = p.lan_out || 0;
+  if (state.scope === 'lan') return { in: lanIn, out: lanOut };
+  if (state.scope === 'wan') return { in: Math.max(0, inbound - lanIn), out: Math.max(0, outbound - lanOut) };
+  return { in: inbound, out: outbound };
+}
+
+function toast(msg) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+/* ------------------------------------------------------------------ fetch */
+async function fetchMeta() {
+  try {
+    const res = await fetch('/api/meta', { cache: 'no-store' });
+    state.meta = await res.json();
+    $('#nodeName').textContent = state.meta.node;
+    $('#ifaceText').textContent = (state.meta.ifaces || []).join(', ') || '未选择网卡';
+    $('#ver').textContent = 'v' + state.meta.version;
+    const addr = Object.entries(state.meta.local_addrs || {})
+      .map(([k, v]) => `${k}: ${v.join(' / ')}`).join(' · ');
+    $('#footRight').textContent = addr ? `本机地址 ${addr}` : '';
+  } catch (e) { /* 忽略 */ }
+}
+
+function setLive(mode) {
+  const badge = $('#liveBadge');
+  badge.classList.remove('paused', 'error');
+  if (mode === 'error') {
+    badge.classList.add('error');
+    $('#liveText').textContent = '连接失败，重试中';
+  } else if (mode === 'paused') {
+    badge.classList.add('paused');
+    $('#liveText').textContent = '已暂停';
+  } else {
+    $('#liveText').textContent = '实时监控';
+  }
+}
+
+async function refresh() {
+  if (state.loading) return;
+  state.loading = true;
+  const params = new URLSearchParams({
+    range: state.range,
+    tab: state.tab,
+    proto: state.proto,
+    scope: state.scope,
+    q: state.q,
+    order: state.tab === 'blocked' ? 'last' : state.sort,
+    limit: '80',
+  });
+  try {
+    const res = await fetch('/api/dashboard?' + params.toString(), { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    state.data = data;
+    render(data);
+    if (!state.paused) setLive('ok');
+  } catch (e) {
+    setLive('error');
+  } finally {
+    state.loading = false;
+  }
+}
+
+/* ----------------------------------------------------------------- render */
+function render(d) {
+  const s = d.summary;
+  $('#kpiIn').textContent = fmtBytes(s.in_bytes);
+  $('#kpiOut').textContent = fmtBytes(s.out_bytes);
+  $('#kpiConns').textContent = fmtNum(s.active_conns);
+  $('#kpiWindowConns').textContent = fmtNum(s.window_conns);
+  $('#kpiBlocked').textContent = fmtNum(s.blocked_24h);
+  $('#kpiBlockedWin').textContent = fmtNum(s.blocked);
+  $('#kpiLan').textContent = fmtBytes(s.lan_bytes);
+  $('#lanIn').textContent = fmtBytes(s.lan_in);
+  $('#lanOut').textContent = fmtBytes(s.lan_out);
+  $('#rateIn').textContent = '↓ ' + fmtRate(s.rate_in);
+  $('#rateOut').textContent = '↑ ' + fmtRate(s.rate_out);
+  $('#todayIn').textContent = fmtBytes(s.today_in);
+  $('#todayOut').textContent = fmtBytes(s.today_out);
+  const rangeText = `${RANGE_LABEL[state.range] || ''}`;
+  $('#rangeLabel1').textContent = rangeText;
+  $('#rangeLabel2').textContent = rangeText;
+
+  renderSeries(d.series || []);
+  renderDonut(d.proto_split || []);
+  renderBars('#topSrc', d.top_src || [], '入站', (it) => `${it.conns || 0} 个连接`);
+  renderBars('#topDst', d.top_dst || [], '出站', (it) => `${it.conns || 0} 个连接`);
+  renderBlockedBars(d.top_blocked || []);
+  renderCapture(d);
+  renderSpark(d.series || []);
+  renderTable(d);
+  $('#blockedCount').textContent = fmtNum(s.blocked_24h);
+}
+
+function renderSeries(points) {
+  const canvas = $('#trendCanvas');
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth || 600;
+  const h = canvas.clientHeight || 260;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const pad = { l: 52, r: 10, t: 12, b: 24 };
+  const iw = Math.max(10, w - pad.l - pad.r);
+  const ih = Math.max(10, h - pad.t - pad.b);
+  canvas._geom = { pad, iw, ih, n: points.length, w, h };
+
+  ctx.font = '10px "SFMono-Regular", Consolas, monospace';
+  ctx.textBaseline = 'middle';
+
+  if (!points.length) {
+    ctx.fillStyle = '#64748b';
+    ctx.textAlign = 'center';
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText('正在等待流量…', w / 2, h / 2);
+    $('#trendPeak').textContent = '峰值 —';
+    return;
+  }
+
+  const values = points.map(splitPoint);
+  let maxV = 1;
+  values.forEach((v) => { maxV = Math.max(maxV, v.in, v.out); });
+  const ymax = niceMax(maxV * 1.04);
+
+  ctx.strokeStyle = 'rgba(148,163,184,0.10)';
+  ctx.fillStyle = '#64748b';
+  ctx.lineWidth = 1;
+  ctx.textAlign = 'right';
+  for (let i = 0; i <= 4; i++) {
+    const y = Math.round(pad.t + ih - (ih * i) / 4) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(pad.l, y);
+    ctx.lineTo(pad.l + iw, y);
+    ctx.stroke();
+    ctx.fillText(fmtBytes((ymax * i) / 4, 0), pad.l - 9, y);
+  }
+
+  const X = (i) => pad.l + (points.length === 1 ? iw / 2 : (iw * i) / (points.length - 1));
+  const Y = (v) => pad.t + ih - ih * Math.min(1, (v || 0) / ymax);
+
+  const ticks = Math.min(5, points.length);
+  for (let i = 0; i < ticks; i++) {
+    const idx = Math.round(((points.length - 1) * i) / Math.max(1, ticks - 1));
+    ctx.textAlign = i === 0 ? 'left' : (i === ticks - 1 ? 'right' : 'center');
+    ctx.fillText(fmtClock(points[idx].ts), X(idx), h - 9);
+  }
+
+  drawArea(ctx, values, 'in', '#22d3ee', X, Y, pad, ih);
+  drawArea(ctx, values, 'out', '#a78bfa', X, Y, pad, ih);
+
+  if (state.hover >= 0 && state.hover < points.length) {
+    const v = values[state.hover];
+    const x = X(state.hover);
+    ctx.strokeStyle = 'rgba(226,232,240,0.22)';
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x, pad.t);
+    ctx.lineTo(x, pad.t + ih);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    [[v.in, '#22d3ee'], [v.out, '#a78bfa']].forEach(([val, color]) => {
+      ctx.beginPath();
+      ctx.arc(x, Y(val), 3.2, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.strokeStyle = '#0b111c';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    });
+  }
+
+  const peak = values.reduce((m, v) => Math.max(m, v.in, v.out), 0);
+  $('#trendPeak').textContent = `峰值 ${fmtBytes(peak)} · ${SCOPE_LABEL[state.scope] || ''}`;
+}
+
+function drawArea(ctx, values, key, color, X, Y, pad, ih) {
+  const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + ih);
+  grad.addColorStop(0, hexA(color, 0.26));
+  grad.addColorStop(1, hexA(color, 0.01));
+  ctx.beginPath();
+  ctx.moveTo(X(0), pad.t + ih);
+  values.forEach((v, i) => ctx.lineTo(X(i), Y(v[key])));
+  ctx.lineTo(X(values.length - 1), pad.t + ih);
+  ctx.closePath();
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  ctx.beginPath();
+  values.forEach((v, i) => {
+    const x = X(i), y = Y(v[key]);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.9;
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.stroke();
+}
+
+function renderSpark(points) {
+  if (!points || points.length < 2) return;
+  const tail = points.slice(-46).map(splitPoint);
+  const max = Math.max(1, ...tail.map((p) => Math.max(p.in, p.out)));
+  const build = (key) => tail.map((p, i) => {
+    const x = 1 + (i / (tail.length - 1)) * 98;
+    const y = 26 - Math.min(1, (p[key] || 0) / max) * 22;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(' ');
+  const inEl = $('#sparkIn');
+  const outEl = $('#sparkOut');
+  if (inEl) inEl.setAttribute('points', build('in'));
+  if (outEl) outEl.setAttribute('points', build('out'));
+}
+
+function hexA(hex, a) {
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return `rgba(${r},${g},${b},${a})`;
+}
+
+function niceMax(v) {
+  // 以 1024 为台阶取整，保证纵轴刻度落在整齐的 KB/MB/GB 上
+  if (!isFinite(v) || v <= 0) return 1;
+  const units = [1, 1024, 1048576, 1073741824, 1099511627776];
+  let unit = 1;
+  for (const u of units) {
+    if (u <= v) unit = u;
+  }
+  const n = v / unit;
+  const steps = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12, 16, 20, 25, 30, 40, 50, 60, 80, 100];
+  const s = steps.find((x) => n <= x + 1e-9) || 100;
+  return s * unit;
+}
+
+function renderDonut(items) {
+  const canvas = $('#donutCanvas');
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth || 200;
+  const h = canvas.clientHeight || 150;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const total = items.reduce((a, b) => a + (b.bytes || 0), 0);
+  const cx = w / 2, cy = h / 2;
+  const r = Math.min(w, h) / 2 - 6;
+  const inner = r * 0.63;
+
+  if (!total) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, (r + inner) / 2, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(148,163,184,0.14)';
+    ctx.lineWidth = r - inner;
+    ctx.stroke();
+    $('#donutTotal').textContent = '0 B';
+  } else {
+    let start = -Math.PI / 2;
+    const gap = items.length > 1 ? 0.03 : 0;
+    items.forEach((item) => {
+      const frac = (item.bytes || 0) / total;
+      const end = start + frac * Math.PI * 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, (r + inner) / 2, start + gap / 2, Math.max(start + gap / 2, end - gap / 2));
+      ctx.strokeStyle = PROTO_COLOR[item.proto] || PROTO_COLOR.other;
+      ctx.lineWidth = r - inner;
+      ctx.lineCap = 'butt';
+      ctx.stroke();
+      start = end;
+    });
+    $('#donutTotal').textContent = fmtBytes(total);
+  }
+
+  const legend = $('#protoLegend');
+  if (!items.length) {
+    legend.innerHTML = '<div class="empty small">暂无协议数据</div>';
+    return;
+  }
+  legend.innerHTML = items.map((it) => {
+    const pct = total ? ((it.bytes / total) * 100).toFixed(1) : '0.0';
+    return `<div class="proto-row">
+      <i style="background:${PROTO_COLOR[it.proto] || PROTO_COLOR.other}"></i>
+      <span class="name">${esc((it.proto || '').toUpperCase())}</span>
+      <span class="val">${fmtBytes(it.bytes)}</span>
+      <span class="pct">${pct}%</span>
+    </div>`;
+  }).join('');
+}
+
+function renderBars(sel, items, kind, subFn) {
+  const box = $(sel);
+  if (!items || !items.length) {
+    box.innerHTML = `<div class="empty small">暂无${kind}数据</div>`;
+    return;
+  }
+  const max = Math.max(...items.map((i) => i.bytes || 0), 1);
+  box.innerHTML = items.slice(0, 6).map((it) => {
+    const w = Math.max(2, ((it.bytes || 0) / max) * 100);
+    return `<div class="bar-item">
+      <div class="bar-top">
+        <span class="bar-ip" data-ip="${esc(it.ip)}">${esc(it.ip)}</span>
+        <span class="bar-sub">${subFn(it)}</span>
+        <span class="bar-val">${fmtBytes(it.bytes)}</span>
+      </div>
+      <div class="bar-track"><div class="bar-fill" style="width:${w.toFixed(1)}%"></div></div>
+    </div>`;
+  }).join('');
+}
+
+function renderBlockedBars(items) {
+  const box = $('#topBlocked');
+  if (!items || !items.length) {
+    box.innerHTML = '<div class="empty small">暂无拦截记录</div>';
+    return;
+  }
+  const max = Math.max(...items.map((i) => i.hits || 0), 1);
+  box.innerHTML = items.slice(0, 6).map((it) => {
+    const w = Math.max(2, ((it.hits || 0) / max) * 100);
+    return `<div class="bar-item">
+      <div class="bar-top">
+        <span class="bar-ip" data-ip="${esc(it.ip)}">${esc(it.ip)}</span>
+        <span class="bar-sub">${it.ports || 0} 个端口</span>
+        <span class="bar-val">${fmtNum(it.hits)} 次</span>
+      </div>
+      <div class="bar-track"><div class="bar-fill bad" style="width:${w.toFixed(1)}%"></div></div>
+    </div>`;
+  }).join('');
+}
+
+function renderCapture(d) {
+  const c = d.capture;
+  $('#capIfaces').textContent = (c.ifaces || []).join(', ') || '—';
+  $('#capPackets').textContent = fmtNum(c.captured);
+  $('#capDrops').textContent = fmtNum(c.drops);
+  $('#capTracked').textContent = fmtNum(c.tracked);
+  $('#capUptime').textContent = fmtDuration(c.uptime);
+  const badge = $('#captureBadge');
+  if (!c.running) {
+    badge.className = 'badge bad';
+    badge.textContent = c.error ? '抓包失败' : '已停止';
+  } else if (c.drops > 0 && c.captured > 0 && c.drops / (c.captured + c.drops) > 0.02) {
+    badge.className = 'badge warn';
+    badge.textContent = '有丢包';
+  } else {
+    badge.className = 'badge ok';
+    badge.textContent = '运行中';
+  }
+}
+
+/* ------------------------------------------------------------------ table */
+const FLOW_HEAD = `<tr>
+  <th>方向</th><th>访问方</th><th>目标</th><th>协议</th><th>服务</th>
+  <th>状态</th><th class="num">↓ 流入</th><th class="num">↑ 流出</th>
+  <th class="num">合计</th><th>最近活动</th>
+</tr>`;
+
+const BLOCK_HEAD = `<tr>
+  <th>最后尝试</th><th>来源 IP</th><th>目标端口</th><th>协议</th>
+  <th>服务</th><th>原因</th><th class="num">尝试次数</th>
+</tr>`;
+
+const DIR_META = {
+  inbound: { cls: 'in', text: '↓ 入站' },
+  outbound: { cls: 'out', text: '↑ 出站' },
+};
+
+function renderTable(d) {
+  const head = $('#tableHead');
+  const body = $('#tableBody');
+  const isBlocked = state.tab === 'blocked';
+  head.innerHTML = isBlocked ? BLOCK_HEAD : FLOW_HEAD;
+  $('#protoSeg').style.visibility = isBlocked ? 'hidden' : 'visible';
+  $('#sortSel').style.visibility = isBlocked ? 'hidden' : 'visible';
+
+  if (isBlocked) {
+    const rows = d.blocked || [];
+    if (!rows.length) {
+      body.innerHTML = `<tr class="empty-row"><td colspan="7"><span class="big">没有被拦截的访问</span>最近 24 小时内没有检测到被丢弃或被拒绝的外网访问</td></tr>`;
+    } else {
+      body.innerHTML = rows.map((b) => `<tr>
+        <td class="mono-time">${fmtDateTime(b.ts)}</td>
+        <td>${ipCell(b.src_ip, b.src_port)}</td>
+        <td class="port-cell">${b.dst_port}</td>
+        <td><span class="proto ${esc(b.proto)}">${esc((b.proto || '').toUpperCase())}</span></td>
+        <td><span class="svc">${esc(b.service || '未知')}</span></td>
+        <td><span class="status ${b.reason && b.reason.includes('RST') ? 'refused' : 'blocked'}"><i></i>${esc(b.reason || '被拦截')}</span></td>
+        <td class="num total">×${fmtNum(b.hits)}</td>
+      </tr>`).join('');
+    }
+    $('#tableInfo').innerHTML = `共 <b>${fmtNum(rows.length)}</b> 条拦截记录（最近 24 小时）`;
+    return;
+  }
+
+  const rows = d.flows || [];
+  if (!rows.length) {
+    const msg = state.q ? `没有匹配 “${esc(state.q)}” 的连接` : '当前筛选条件下没有连接记录';
+    body.innerHTML = `<tr class="empty-row"><td colspan="10"><span class="big">${msg}</span>切换时间范围、网络范围或清空搜索试试</td></tr>`;
+  } else {
+    body.innerHTML = rows.map((f) => {
+      const dir = DIR_META[f.direction] || DIR_META.inbound;
+      const statusCls = f.status || 'closed';
+      const inCls = f.bytes_in ? 'num in' : 'num zero';
+      const outCls = f.bytes_out ? 'num out' : 'num zero';
+      return `<tr>
+        <td><span class="dir ${dir.cls}">${dir.text}</span></td>
+        <td>${ipCell(f.client_ip, f.client_port)}</td>
+        <td><span class="arrow">→</span> ${ipCell(f.server_ip, f.server_port)}</td>
+        <td><span class="proto ${esc(f.proto)}">${esc((f.proto || '').toUpperCase())}</span></td>
+        <td><span class="svc">${esc(f.service || '未知端口')}</span></td>
+        <td><span class="status ${esc(statusCls)}"><i></i>${esc(STATUS_TEXT[f.status] || f.status_label || f.status)}</span></td>
+        <td class="${inCls}">${f.bytes_in ? fmtBytes(f.bytes_in) : '—'}</td>
+        <td class="${outCls}">${f.bytes_out ? fmtBytes(f.bytes_out) : '—'}</td>
+        <td class="num total">${fmtBytes(f.bytes_total)}</td>
+        <td class="muted">${relTime(f.last_seen)}</td>
+      </tr>`;
+    }).join('');
+  }
+  $('#tableInfo').innerHTML = `显示 <b>${fmtNum(rows.length)}</b> 条连接 · 当前条件共 <b>${fmtNum(d.summary.window_conns)}</b> 条 · ${SCOPE_LABEL[state.scope] || ''}`;
+}
+
+/* ----------------------------------------------------------------- events */
+function bindEvents() {
+  $('#rangeSeg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-range]');
+    if (!btn) return;
+    $$('#rangeSeg button').forEach((b) => b.classList.toggle('on', b === btn));
+    state.range = btn.dataset.range;
+    state.hover = -1;
+    refresh();
+  });
+
+  $('#scopeSeg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-scope]');
+    if (!btn) return;
+    $$('#scopeSeg button').forEach((b) => b.classList.toggle('on', b === btn));
+    state.scope = btn.dataset.scope;
+    if (state.tab === 'blocked' && state.scope === 'lan') {
+      state.tab = 'all';
+      $$('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === 'all'));
+    }
+    state.hover = -1;
+    refresh();
+  });
+
+  $('#tabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-tab]');
+    if (!btn) return;
+    $$('#tabs button').forEach((b) => b.classList.toggle('on', b === btn));
+    state.tab = btn.dataset.tab;
+    try { history.replaceState(null, '', '#' + state.tab); } catch (err) { /* noop */ }
+    if (state.tab === 'blocked') {
+      state.q = '';
+      $('#searchInput').value = '';
+    }
+    refresh();
+  });
+
+  $('#protoSeg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-proto]');
+    if (!btn) return;
+    $$('#protoSeg button').forEach((b) => b.classList.toggle('on', b === btn));
+    state.proto = btn.dataset.proto;
+    refresh();
+  });
+
+  $('#sortSel').addEventListener('change', (e) => {
+    state.sort = e.target.value;
+    refresh();
+  });
+
+  let timer = null;
+  $('#searchInput').addEventListener('input', (e) => {
+    clearTimeout(timer);
+    const v = e.target.value.trim();
+    timer = setTimeout(() => { state.q = v; refresh(); }, 320);
+  });
+
+  $('#pauseBtn').addEventListener('click', () => {
+    state.paused = !state.paused;
+    $('#pauseBtn').textContent = state.paused ? '继续' : '暂停';
+    setLive(state.paused ? 'paused' : 'ok');
+  });
+
+  $('#exportBtn').addEventListener('click', () => {
+    const p = new URLSearchParams({
+      range: state.range,
+      tab: state.tab,
+      scope: state.scope,
+      direction: state.tab === 'inbound' || state.tab === 'outbound' ? state.tab : 'all',
+    });
+    window.location.href = '/api/export.csv?' + p.toString();
+    toast('正在导出当前筛选结果');
+  });
+
+  document.addEventListener('click', (e) => {
+    const ip = e.target.closest('[data-ip]');
+    if (!ip) return;
+    const value = ip.dataset.ip;
+    state.q = value;
+    $('#searchInput').value = value;
+    if (state.tab === 'blocked') {
+      state.tab = 'all';
+      $$('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === 'all'));
+    }
+    refresh();
+    toast(`已按 IP ${value} 筛选`);
+  });
+
+  const canvas = $('#trendCanvas');
+  canvas.addEventListener('mousemove', (e) => {
+    const geom = canvas._geom;
+    if (!geom || !geom.n) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const ratio = Math.max(0, Math.min(1, (x - geom.pad.l) / geom.iw));
+    const idx = Math.round(ratio * (geom.n - 1));
+    if (idx === state.hover) return;
+    state.hover = idx;
+    renderSeries(state.data ? state.data.series : []);
+    showTip(idx, e.clientX - rect.left, rect);
+  });
+  canvas.addEventListener('mouseleave', () => {
+    state.hover = -1;
+    $('#chartTip').style.opacity = 0;
+    renderSeries(state.data ? state.data.series : []);
+  });
+
+  window.addEventListener('resize', () => {
+    if (!state.data) return;
+    renderSeries(state.data.series || []);
+    renderDonut(state.data.proto_split || []);
+  });
+}
+
+function showTip(idx, left, rect) {
+  const points = (state.data && state.data.series) || [];
+  const p = points[idx];
+  if (!p) return;
+  const v = splitPoint(p);
+  const tip = $('#chartTip');
+  tip.innerHTML = `<div class="t">${fmtClock(p.ts)} · ${SCOPE_LABEL[state.scope]}</div>
+    <div class="row"><span style="color:#22d3ee">入站</span><b>${fmtBytes(v.in)}</b></div>
+    <div class="row"><span style="color:#a78bfa">出站</span><b>${fmtBytes(v.out)}</b></div>`;
+  const clampX = Math.max(90, Math.min(rect.width - 90, left));
+  tip.style.left = clampX + 'px';
+  tip.style.top = '8px';
+  tip.style.opacity = 1;
+}
+
+/* -------------------------------------------------------------------- init */
+function readUrlState() {
+  const q = new URLSearchParams(location.search);
+  const tab = q.get('tab') || (location.hash || '').replace('#', '');
+  if (['all', 'inbound', 'outbound', 'blocked'].includes(tab)) state.tab = tab;
+  const r = q.get('range');
+  if (RANGE_LABEL[r]) state.range = r;
+  const sc = q.get('scope');
+  if (['all', 'lan', 'wan'].includes(sc)) state.scope = sc;
+  $$('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === state.tab));
+  $$('#rangeSeg button').forEach((b) => b.classList.toggle('on', b.dataset.range === state.range));
+  $$('#scopeSeg button').forEach((b) => b.classList.toggle('on', b.dataset.scope === state.scope));
+}
+
+(async function init() {
+  readUrlState();
+  bindEvents();
+  await fetchMeta();
+  await refresh();
+  setInterval(() => { if (!state.paused) refresh(); }, 2000);
+})();

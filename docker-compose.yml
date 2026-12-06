@@ -1,0 +1,62 @@
+# NAS 流量哨兵 —— 直接使用 GitHub 上构建好的镜像
+#
+# 镜像来源：GitHub Container Registry (ghcr.io)
+#   ghcr.io/<GITHUB_OWNER>/nas-traffic-monitor:<IMAGE_TAG>
+#
+# 使用前：cp .env.example .env，把 GITHUB_OWNER 改成你的 GitHub 用户名
+# 启动：  docker compose up -d
+#
+# 想从源码本地构建，改用：docker compose -f docker-compose.build.yml up -d --build
+
+services:
+  trafficmon:
+    # 推送代码后，GitHub Actions 会自动构建 amd64 / arm64 双架构镜像
+    # 不想用 .env 的话，把下面 ${GITHUB_OWNER:?...} 整段直接换成你的用户名即可
+    image: ghcr.io/${GITHUB_OWNER:?请在 .env 中设置 GITHUB_OWNER=你的GitHub用户名}/nas-traffic-monitor:${IMAGE_TAG:-latest}
+    container_name: nas-traffic-monitor
+    restart: unless-stopped
+
+    # 必须使用 host 网络，否则抓包只能看到容器自己的流量
+    network_mode: host
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      # auto = 自动选择带 IPv4 的物理网卡；多网卡可写 eth0,eth1，群晖常为 ovs_eth0
+      CAPTURE_IFACES: ${CAPTURE_IFACES:-auto}
+      PORT: ${PORT:-8787}
+      DB_PATH: /data/traffic.db
+      # 额外的内网网段（例如 VPN、旁路镜像网段），逗号分隔 CIDR
+      EXTRA_LOCAL_NETS: ${EXTRA_LOCAL_NETS:-}
+      RETENTION_DAYS: ${RETENTION_DAYS:-7}
+      # 1 = 首次启动写入演示数据，仅用于预览界面
+      SEED_DEMO: ${SEED_DEMO:-0}
+      # 可选：宿主机 iptables LOG 文件，用于精确识别被丢弃的访问
+      IPTABLES_LOG: /var/log/iptables.log
+
+    volumes:
+      # 数据目录，群晖可改成 /volume1/docker/nas-traffic-monitor/data
+      - ${DATA_DIR:-./data}:/data
+      # 若已配置 iptables 日志，取消下一行注释
+      # - /var/log/iptables.log:/var/log/iptables.log:ro
+
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 8192
+
+    # 限制日志体积，避免长期运行占满系统盘
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3

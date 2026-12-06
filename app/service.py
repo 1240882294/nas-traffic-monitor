@@ -1,0 +1,104 @@
+"""服务装配：抓包线程 + 落库线程 + 维护线程。"""
+from __future__ import annotations
+
+import logging
+import socket
+import threading
+import time
+
+from . import config as cfg
+from .capture import Sniffer
+from .flows import FlowTable
+from .logwatch import LogWatcher
+from .netinfo import LocalNetworks
+from .storage import Store
+
+log = logging.getLogger("trafficmon")
+
+
+class Service:
+    def __init__(self) -> None:
+        self.local = LocalNetworks(cfg.extra_nets())
+        self.store = Store()
+        self.table = FlowTable(self.local, on_blocked=self.store.add_blocked)
+
+        ifaces = cfg.CAPTURE_IFACES
+        if not ifaces or ifaces == ["auto"]:
+            ifaces = self.local.primary_ifaces()
+        self.ifaces = ifaces
+        self.sniffer = Sniffer(ifaces, self.table, self.local)
+        self.logwatch = LogWatcher(cfg.IPTABLES_LOG, self.store.add_blocked, self.local.is_local)
+        self.started_at = time.time()
+        self.hostname = cfg.NODE_NAME or socket.gethostname()
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+
+    # ------------------------------------------------------------------ 启动
+    def start(self) -> None:
+        if cfg.SEED_DEMO:
+            from .demo import seed_if_empty
+            if seed_if_empty(self.store):
+                log.info("已写入演示数据（SEED_DEMO=1）")
+        self._prime_history()
+        self.sniffer.start()
+        self.logwatch.start()
+        self._spawn(self._flush_loop, "flusher")
+        self._spawn(self._maint_loop, "maintainer")
+        log.info("monitoring interfaces: %s", ", ".join(self.ifaces) or "(none)")
+
+    def _prime_history(self) -> None:
+        now = time.time()
+        rows = self.store.series(now - 6 * 3600, now - 60, 60)
+        for row in rows:
+            for direction in ("inbound", "outbound", "lan_in", "lan_out"):
+                value = row.get(direction) or 0
+                if value:
+                    self.table.prime(row["ts"], direction, value)
+
+    def _spawn(self, target, name: str) -> None:
+        t = threading.Thread(target=target, name=name, daemon=True)
+        t.start()
+        self._threads.append(t)
+
+    def _flush_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                rows = self.table.take_dirty()
+                if rows:
+                    self.store.upsert_flows(rows)
+                series = self.table.take_series()
+                if series:
+                    self.store.add_series(series)
+            except Exception as exc:  # 数据库写失败不能让采集停掉
+                log.warning("flush failed: %s", exc)
+            self._stop.wait(2.0)
+
+    def _maint_loop(self) -> None:
+        last_prune = 0.0
+        while not self._stop.is_set():
+            try:
+                self.table.maintenance()
+                if time.time() - last_prune > 600:
+                    self.store.prune()
+                    last_prune = time.time()
+            except Exception as exc:
+                log.warning("maintenance failed: %s", exc)
+            self._stop.wait(1.0)
+
+    def flush_now(self) -> None:
+        try:
+            rows = self.table.take_dirty()
+            if rows:
+                self.store.upsert_flows(rows)
+            series = self.table.take_series()
+            if series:
+                self.store.add_series(series)
+        except Exception as exc:
+            log.warning("flush failed: %s", exc)
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.sniffer.stop()
+        self.logwatch.stop()
+        self.flush_now()
+        self.store.close()

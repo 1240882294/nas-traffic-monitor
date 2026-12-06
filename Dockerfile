@@ -1,0 +1,30 @@
+# 国内网络可改用镜像源：
+#   --build-arg BASE_IMAGE=docker.m.daocloud.io/library/python:3.11-slim
+#   --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG BASE_IMAGE=python:3.11-slim
+FROM ${BASE_IMAGE}
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    TZ=Asia/Shanghai \
+    DB_PATH=/data/traffic.db \
+    PORT=8787
+
+WORKDIR /app
+
+ARG PIP_INDEX_URL=https://pypi.org/simple
+COPY requirements.txt .
+RUN pip install --no-cache-dir -i ${PIP_INDEX_URL} -r requirements.txt
+
+COPY app ./app
+COPY scripts ./scripts
+
+RUN mkdir -p /data
+
+# 抓包需要 CAP_NET_RAW，容器内以 root 运行以打开原始套接字
+EXPOSE 8787
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/health', timeout=3)" || exit 1
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8787", "--no-access-log"]

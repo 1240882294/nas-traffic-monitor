@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NAS 流量哨兵 · 入站/出站流量与访问审计</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220'/%3E%3Cpath d='M8 20l5-6 4 4 7-9' stroke='%2322d3ee' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<div class="glow"></div>
+
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M4 14.5 8.5 9l3.4 3.6L20 5" stroke="url(#g1)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M4 19.5h16" stroke="rgba(148,163,184,.45)" stroke-width="2" stroke-linecap="round"/>
+          <defs><linearGradient id="g1" x1="4" y1="14" x2="20" y2="5">
+            <stop stop-color="#22d3ee"/><stop offset="1" stop-color="#a78bfa"/>
+          </linearGradient></defs>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>NAS 流量哨兵</h1>
+        <p><span id="nodeName">连接中…</span><span class="sep">/</span><span id="ifaceText">--</span></p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <div class="seg scope" id="scopeSeg">
+        <button data-scope="all" class="on">全部网络</button>
+        <button data-scope="lan">内网</button>
+        <button data-scope="wan">公网</button>
+      </div>
+      <div class="live" id="liveBadge"><span class="pulse"></span><span id="liveText">实时监控</span></div>
+      <button class="btn ghost" id="pauseBtn" title="暂停自动刷新">暂停</button>
+      <button class="btn" id="exportBtn">导出 CSV</button>
+    </div>
+  </header>
+
+  <section class="kpis">
+    <div class="card kpi">
+      <div class="kpi-top"><span class="chip-dot in"></span>入站流量<span class="kpi-range" id="rangeLabel1">近 15 分钟</span></div>
+      <div class="kpi-value" id="kpiIn">—</div>
+      <div class="kpi-meta"><span class="rate in" id="rateIn">0 B/s</span><span class="divider"></span><span class="today">今日 <b id="todayIn">—</b></span></div>
+      <svg class="spark" viewBox="0 0 100 28" preserveAspectRatio="none"><polyline id="sparkIn" points="" fill="none" stroke="#22d3ee" stroke-width="1.4" vector-effect="non-scaling-stroke"/></svg>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-top"><span class="chip-dot out"></span>出站流量<span class="kpi-range" id="rangeLabel2">近 15 分钟</span></div>
+      <div class="kpi-value" id="kpiOut">—</div>
+      <div class="kpi-meta"><span class="rate out" id="rateOut">0 B/s</span><span class="divider"></span><span class="today">今日 <b id="todayOut">—</b></span></div>
+      <svg class="spark" viewBox="0 0 100 28" preserveAspectRatio="none"><polyline id="sparkOut" points="" fill="none" stroke="#a78bfa" stroke-width="1.4" vector-effect="non-scaling-stroke"/></svg>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-top"><span class="chip-dot live"></span>活跃连接<span class="kpi-range">实时</span></div>
+      <div class="kpi-value" id="kpiConns">—</div>
+      <div class="kpi-meta">区间内连接 <b id="kpiWindowConns">—</b> 条</div>
+      <div class="kpi-foot"><span>正在传输或握手中的会话</span></div>
+    </div>
+    <div class="card kpi danger">
+      <div class="kpi-top"><span class="chip-dot bad"></span>被拦截访问<span class="kpi-range">近 24 小时</span></div>
+      <div class="kpi-value" id="kpiBlocked">—</div>
+      <div class="kpi-meta">当前区间 <b id="kpiBlockedWin">—</b> 次 · 含拒绝/无响应</div>
+      <div class="kpi-foot"><span>外网主动访问被丢弃</span></div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-top"><span class="chip-dot internal"></span>内网流量<span class="kpi-range">同网段</span></div>
+      <div class="kpi-value" id="kpiLan">—</div>
+      <div class="kpi-meta">↓ <b id="lanIn">—</b> · ↑ <b id="lanOut">—</b></div>
+      <div class="kpi-foot"><span>内网设备 ↔ NAS，已含在入站/出站内</span></div>
+    </div>
+  </section>
+
+  <section class="grid-main">
+    <div class="card chart-card">
+      <div class="card-head">
+        <div>
+          <h2>流量趋势</h2>
+          <p class="muted">每个点为一段时间内的字节数，入站与出站分开统计</p>
+        </div>
+        <div class="seg" id="rangeSeg">
+          <button data-range="15m" class="on">15 分钟</button>
+          <button data-range="1h">1 小时</button>
+          <button data-range="6h">6 小时</button>
+          <button data-range="24h">24 小时</button>
+        </div>
+      </div>
+      <div class="chart-wrap" id="trendWrap">
+        <canvas id="trendCanvas"></canvas>
+        <div class="chart-tip" id="chartTip"></div>
+      </div>
+      <div class="legend">
+        <span><i class="line in"></i>入站</span>
+        <span><i class="line out"></i>出站</span>
+        <span class="legend-spacer"></span>
+        <span class="muted" id="trendPeak">峰值 —</span>
+      </div>
+    </div>
+
+    <div class="side">
+      <div class="card donut-card">
+        <div class="card-head"><h2>协议分布</h2><p class="muted">按 TCP / UDP / ICMP</p></div>
+        <div class="donut-wrap">
+          <canvas id="donutCanvas"></canvas>
+          <div class="donut-center"><b id="donutTotal">—</b><span>总流量</span></div>
+        </div>
+        <div class="proto-legend" id="protoLegend"></div>
+      </div>
+      <div class="card capture-card">
+        <div class="card-head"><h2>采集状态</h2><span class="badge ok" id="captureBadge">运行中</span></div>
+        <ul class="capture-list">
+          <li><span>抓包网卡</span><b id="capIfaces">—</b></li>
+          <li><span>已捕获数据包</span><b id="capPackets">—</b></li>
+          <li><span>内核丢包</span><b id="capDrops">—</b></li>
+          <li><span>内存跟踪会话</span><b id="capTracked">—</b></li>
+          <li><span>运行时长</span><b id="capUptime">—</b></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="grid-top">
+    <div class="card">
+      <div class="card-head"><h2>访问来源 TOP</h2><p class="muted">谁在主动访问 NAS</p></div>
+      <div class="bars" id="topSrc"><div class="empty small">暂无入站数据</div></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>出站目的地 TOP</h2><p class="muted">NAS 把数据发到了哪里</p></div>
+      <div class="bars" id="topDst"><div class="empty small">暂无出站数据</div></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>拦截来源 TOP</h2><p class="muted">最近 24 小时尝试最多的 IP</p></div>
+      <div class="bars" id="topBlocked"><div class="empty small">暂无拦截记录</div></div>
+    </div>
+  </section>
+
+  <section class="card table-card">
+    <div class="table-head">
+      <div class="tabs" id="tabs">
+        <button data-tab="all" class="on">全部连接</button>
+        <button data-tab="inbound">入站访问</button>
+        <button data-tab="outbound">出站去向</button>
+        <button data-tab="blocked">被拦截 <span class="count" id="blockedCount">0</span></button>
+      </div>
+      <div class="filters">
+        <div class="seg small" id="protoSeg">
+          <button data-proto="all" class="on">全部</button>
+          <button data-proto="tcp">TCP</button>
+          <button data-proto="udp">UDP</button>
+          <button data-proto="icmp">ICMP</button>
+        </div>
+        <select id="sortSel" class="select">
+          <option value="last">最近活动</option>
+          <option value="bytes">流量最大</option>
+          <option value="in">流入最多</option>
+          <option value="out">流出最多</option>
+        </select>
+        <div class="search">
+          <svg viewBox="0 0 24 24" fill="none"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="m16.5 16.5 4 4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <input id="searchInput" type="search" placeholder="搜索 IP / 端口 / 服务" autocomplete="off">
+        </div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="flow-table" id="flowTable">
+        <thead id="tableHead"></thead>
+        <tbody id="tableBody"></tbody>
+      </table>
+    </div>
+    <div class="table-foot">
+      <span id="tableInfo">—</span>
+      <span class="muted">流量为连接生命周期累计值，卡片为所选区间流量 · 点击 IP 可筛选</span>
+    </div>
+  </section>
+
+  <footer class="foot">
+    <span>NAS 流量哨兵 <b id="ver">v1.0</b> · 被动抓包，不改变任何网络行为</span>
+    <span id="footRight" class="muted">本机地址 --</span>
+  </footer>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

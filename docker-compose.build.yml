@@ -1,0 +1,56 @@
+# 从源码本地构建（不需要 GitHub，也不需要能访问 ghcr.io）
+#
+#   docker compose -f docker-compose.build.yml up -d --build
+#
+# 国内网络拉不动基础镜像时，加两个 build-arg：
+#   docker compose -f docker-compose.build.yml build \
+#     --build-arg BASE_IMAGE=docker.m.daocloud.io/library/python:3.11-slim \
+#     --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+
+services:
+  trafficmon:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-python:3.11-slim}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    image: nas-traffic-monitor:${IMAGE_TAG:-local}
+    container_name: nas-traffic-monitor
+    restart: unless-stopped
+
+    network_mode: host
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      CAPTURE_IFACES: ${CAPTURE_IFACES:-auto}
+      PORT: ${PORT:-8787}
+      DB_PATH: /data/traffic.db
+      EXTRA_LOCAL_NETS: ${EXTRA_LOCAL_NETS:-}
+      RETENTION_DAYS: ${RETENTION_DAYS:-7}
+      SEED_DEMO: ${SEED_DEMO:-0}
+      IPTABLES_LOG: /var/log/iptables.log
+
+    volumes:
+      - ${DATA_DIR:-./data}:/data
+      # - /var/log/iptables.log:/var/log/iptables.log:ro
+
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 8192
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
