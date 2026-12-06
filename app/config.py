@@ -77,6 +77,17 @@ GEO_ENABLED = _env_bool("GEO_ENABLED", True)
 GEO_DB_PATH = _env("GEO_DB_PATH", "")
 # 找不到离线库时自动下载（约 11 MB，写入数据库同目录，只需一次）
 GEO_AUTO_DOWNLOAD = _env_bool("GEO_AUTO_DOWNLOAD", True)
+
+# GeoLite2-City（MaxMind，约 50 MB，覆盖 IPv4 + IPv6，国外城市比 ip2region 准）
+GEO_GEOLITE2 = _env_bool("GEO_GEOLITE2", True)
+# 手动指定 mmdb 文件或目录；留空自动查找 /data、/opt/geo
+GEO_GEOLITE2_PATH = _env("GEO_GEOLITE2_PATH", "")
+# 自定义 mmdb 下载地址（留空用内置镜像列表）
+GEO_GEOLITE2_URL = _env("GEO_GEOLITE2_URL", "")
+# 自定义 ip2region 下载地址（留空用内置镜像列表）
+GEO_IP2REGION_URL = _env("GEO_IP2REGION_URL", "")
+# 国内 IP 是否额外走一次在线核对，进一步纠正省市（默认关闭，离线优先）
+GEO_VERIFY_CN = _env_bool("GEO_VERIFY_CN", False)
 # 离线库未收录的公网 IP，是否调用在线接口补查（ip-api.com，批量 100 个/次）
 GEO_ONLINE = _env_bool("GEO_ONLINE", True)
 GEO_ONLINE_TIMEOUT = _env_float("GEO_ONLINE_TIMEOUT", 3.0)

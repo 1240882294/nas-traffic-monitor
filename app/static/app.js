@@ -473,8 +473,7 @@ function renderGeo(geo) {
   }
   if (geo.ready) {
     const mb = ((geo.size || 0) / 1048576).toFixed(1);
-    const ver = (geo.db.match(/v\d+/) || [''])[0];
-    el.textContent = `${ver || '离线库'} · ${mb} MB`;
+    el.textContent = `${geo.db || '离线库'} · ${mb} MB`;
   } else if (geo.downloading) {
     el.textContent = '正在下载…';
   } else if (geo.online) {

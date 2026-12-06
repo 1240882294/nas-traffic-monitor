@@ -12,6 +12,8 @@
 
 <sub>截图使用 `SEED_DEMO=1` 的演示数据。更多：<a href="docs/chart.png">趋势图</a> · <a href="docs/blocked.png">拦截明细</a> · <a href="docs/mobile.png">手机端</a></sub>
 
+> **只想在 NAS 上跑起来？** 不用克隆仓库、不用改 `.env`：复制 [`docker-compose.ugreen.yml`](docker-compose.ugreen.yml) 全文，**只改 `volumes` 里冒号左边的路径**，粘进 NAS 的 Docker 界面即可。完整文本见下方 [方式 A-2](#方式-a-2nas-专用-compose整段复制即可)。
+
 ---
 
 ## 一、它是怎么工作的
@@ -26,7 +28,7 @@
 | 流量统计 | 按 IP 包总长度（L3 字节）累计；入站 = 进入 NAS，出站 = 离开 NAS，与连接方向无关 |
 | 协议识别 | TCP / UDP / ICMP（含 IPv6、VLAN 标签、分片首包处理） |
 | 服务识别 | 内置 100+ 常见端口（SMB、NFS、DSM 5001、Plex、SSH、RDP…） |
-| IP 归属地 | 内置 ip2region 离线库（约 11 MB，全球 IPv4），解析到**省 / 市 / 运营商**；内网地址自动标注「局域网」，不发任何请求 |
+| IP 归属地 | 内置 ip2region + GeoLite2 双离线库（共 61 MB）：国内解析到**省 / 市 / 运营商**，境外到城市，支持 IPv6；内网地址自动标注「局域网」，默认不发任何请求 |
 | 连接状态 | `SYN-ACK` → 已建立；`RST` → 被拒绝；只有 `SYN` 且超时无任何回应 → **被拦截**；UDP 单向无回包 → 无响应 |
 | 持久化 | SQLite（WAL 模式），连接明细 + 分钟级流量序列 + 拦截记录 |
 
@@ -91,7 +93,125 @@ monitoring interfaces: eth0
 
 > 首次部署想先看界面长什么样：`.env` 里设 `SEED_DEMO=1`，会写入一批演示数据（仅当数据库为空时）。正式使用请改回 `0`。
 
-> 不想用 `.env`？仓库根目录的 [`docker-compose.ugreen.yml`](docker-compose.ugreen.yml) 是写死参数的版本，**只有 `volumes` 里的宿主机路径需要改**，适合直接在 NAS 的 Docker 界面里粘贴。品牌路径对照见 [绿联云部署指南](docs/deploy-ugreen.md)。
+> 不想用 `.env`？见下方「方式 A-2」，整段复制即可。
+
+### 方式 A-2：NAS 专用 compose（整段复制即可）
+
+参数全部写死在文件里，不依赖 `.env`，适合直接在 NAS 的 Docker「项目 / Compose」界面里粘贴。
+
+**全文件只有一行需要改**——`volumes` 里冒号左边那半段：
+
+```yaml
+    volumes:
+      # ★★★ 这一行就是需要修改的地方：冒号左边换成你的目录，右边保持 /data ★★★
+      - /volume1/docker/monitor/data:/data
+```
+
+| 品牌 | 把冒号左边换成 |
+| --- | --- |
+| 绿联云 UGOS | `/volume1/docker/monitor/data`（默认值，路径相同就不用改） |
+| 群晖 DSM | `/volume1/docker/nas-traffic-monitor/data` |
+| 威联通 QTS | `/share/Container/nas-traffic-monitor/data` |
+| unRAID | `/mnt/user/appdata/nas-traffic-monitor/data` |
+| 普通 Linux | `/opt/nas-traffic-monitor/data` |
+
+冒号右边的 `/data`、`DB_PATH` 都**不要动**，它们必须对得上。
+
+完整文件（与仓库根目录 [`docker-compose.ugreen.yml`](docker-compose.ugreen.yml) 完全一致，可整段复制）：
+
+```yaml
+# ============================================================
+# NAS 流量哨兵 —— Docker Compose（绿联云 / 群晖 / 威联通 / unRAID / 普通 Linux 通用）
+#
+# ★ 全文件只有一行需要按你的机器修改 ★
+#     volumes 里的  /volume1/docker/monitor/data
+#     把它换成你 NAS 上实际的数据目录；冒号右边的 /data 千万不要改。
+#
+#   绿联云        /volume1/docker/monitor/data
+#   群晖          /volume1/docker/nas-traffic-monitor/data
+#   威联通        /share/Container/nas-traffic-monitor/data
+#   unRAID        /mnt/user/appdata/nas-traffic-monitor/data
+#   普通 Linux    /opt/nas-traffic-monitor/data
+# ============================================================
+
+services:
+  nas-traffic-monitor:
+    # 镜像由 GitHub Actions 构建，amd64 / arm64 双架构
+    image: ghcr.io/1240882294/nas-traffic-monitor:latest
+    container_name: nas-traffic-monitor
+    restart: unless-stopped
+
+    # 必须 host 网络：bridge 模式下只能抓到容器自己的流量
+    network_mode: host
+
+    # NET_RAW 用于原始套接字抓包，NET_ADMIN 用于读取网卡信息
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+
+    environment:
+      TZ: Asia/Shanghai
+      # auto = 自动挑选带 IPv4 的物理网卡；抓不到流量时改成 eth0 / eth1
+      CAPTURE_IFACES: "auto"
+      # Web 看板端口（host 网络下即 NAS 本机端口）
+      PORT: "8787"
+      # 容器内数据库路径，与下面 volumes 的右侧 /data 对应，不要单独改
+      DB_PATH: /data/traffic.db
+      # 额外视为“内网”的网段（VPN、旁路镜像口），多个用逗号分隔；不需要就留空
+      EXTRA_LOCAL_NETS: ""
+      # 连接明细保留天数
+      RETENTION_DAYS: "7"
+      # 1 = 首次启动写入演示数据，仅用于预览界面；正式使用保持 0
+      SEED_DEMO: "0"
+      # 可选：宿主机 iptables 日志，用于精确识别被防火墙丢弃的访问
+      IPTABLES_LOG: /var/log/iptables.log
+      # ---- IP 归属地 ----
+      # 1 = 在界面上显示每个 IP 的省市与运营商
+      GEO_ENABLED: "1"
+      # 1 = 离线库缺失时自动下载（ip2region 11 MB + GeoLite2 50 MB，只下一次）
+      GEO_AUTO_DOWNLOAD: "1"
+      # 1 = 启用 GeoLite2：国外城市更准，并支持 IPv6（约 50 MB）
+      GEO_GEOLITE2: "1"
+      # 1 = 离线库没收录的公网 IP 走在线补查；介意 IP 外发可设 0
+      GEO_ONLINE: "1"
+      # 指定库路径，一般不用填；留空自动查找 /data、/opt/geo
+      GEO_DB_PATH: ""
+      GEO_GEOLITE2_PATH: ""
+
+    volumes:
+      # ★★★ 这一行就是需要修改的地方：冒号左边换成你的目录，右边保持 /data ★★★
+      - /volume1/docker/monitor/data:/data
+      # 若已在 NAS 上配置 iptables 日志，取消下一行注释
+      # - /var/log/iptables.log:/var/log/iptables.log:ro
+
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 8192
+
+    # 限制日志体积，避免长期运行占满系统盘
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+```
+
+保存后启动：
+
+```bash
+docker compose -f docker-compose.ugreen.yml up -d
+docker compose -f docker-compose.ugreen.yml logs -f
+```
+
+看到 `monitoring interfaces: eth0` 即抓包就位，浏览器打开 `http://<NAS的IP>:8787`。绿联云界面逐步操作见 [绿联云部署指南](docs/deploy-ugreen.md)。
 
 ### 方式 B：本地从源码构建
 
@@ -214,14 +334,36 @@ echo <你的GitHub个人访问令牌> | docker login ghcr.io -u <你的用户名
 
 ### 归属地是怎么来的
 
+两个离线库配合，各负责擅长的部分——和 Lucky 的「IP 地址库」模块用的是同一批数据源：
+
+| 库 | 体积 | 负责 | 说明 |
+| --- | --- | --- | --- |
+| **ip2region v4** | 11 MB | 国内 IPv4 | 省市 + 运营商中文名最完整，微秒级 |
+| **GeoLite2-City** | 50 MB | 境外 + IPv6 | MaxMind 官方数据，按实际路由定位，比注册地准 |
+
+查询顺序：
+
 | 场景 | 行为 |
 | --- | --- |
-| 内网 / 回环 / 链路本地 / 100.64 运营商内网 | 本地判定，直接显示「局域网」「本机」等，**不查询、不出网** |
-| 公网 IPv4 | 查镜像内置的 ip2region 离线库，微秒级、零网络开销 |
-| 离线库未收录（或 IPv6） | 若 `GEO_ONLINE=1`，先批量调 ip-api.com（一次最多 100 个），不通再逐个走 HTTPS 的 ipwho.is；结果永久缓存 |
-| 已查过的 IP | 存在 SQLite 的 `geo` 表 + 内存中，重启后无需重新查询 |
+| 内网 / 回环 / 链路本地 / 100.64 / 文档测试段 | 本地判定，显示「局域网」「文档地址」等，**不查询、不出网** |
+| 国内 IPv4 | 用 ip2region 的中文省市 + 运营商 |
+| 境外 IPv4 | 用 GeoLite2；它只给到国家时，用 ip2region 的城市补全（国家一致才合并） |
+| IPv6 | 用 GeoLite2（带中文城市名） |
+| 两个库都没收录 | `GEO_ONLINE=1` 时先批量调 ip-api.com（一次 100 个），不通再逐个走 HTTPS 的 ipwho.is |
+| 已查过的 IP | 写入 SQLite `geo` 表 + 内存缓存，重启不重查 |
 
-离线库在镜像构建时预置到 `/opt/geo`，所以**开箱即用、断网也能显示归属地**。如果构建时下载失败，容器首次启动会自动下载到 `/data`（约 11 MB，只下一次）；纯内网环境可提前在有网的机器上执行 `python3 scripts/fetch_geoip.py --dir ./data`，再把 `ip2region_v4.xdb` 放进挂载目录。
+**为什么用两个库**：实测同一批 IP，ip2region 把 `45.155.205.233` 标成荷兰，GeoLite2 标成俄罗斯圣彼得堡；`8.8.8.8` 在 ip2region 里是「美国 Louisiana Monroe」（Level 3 的注册地），GeoLite2 只给「美国」。单库都会失真，按国内/境外分工后正好互补。另外 `203.0.113.0/24` 这类文档测试段以前会被解析成某个真实城市，现在直接标为「文档地址」。
+
+**怎么更新地址库**（数据每月变，建议隔几个月更一次）：
+
+```bash
+docker exec -it nas-traffic-monitor python scripts/fetch_geoip.py --dir /data --all --force
+docker restart nas-traffic-monitor
+```
+
+也可以在有网的电脑上跑 `python3 scripts/fetch_geoip.py --dir ./data --all`，把 `ip2region_v4.xdb` 与 `GeoLite2-City.mmdb` 直接丢进挂载的 `data` 目录再重启——容器优先加载 `/data` 下的库，镜像里的旧库不会覆盖它。
+
+**国内下载慢**：给 `GEO_IP2REGION_URL` / `GEO_GEOLITE2_URL` 指定可达的镜像地址即可，格式就是直链。
 
 ## 四、环境变量
 
@@ -251,7 +393,11 @@ echo <你的GitHub个人访问令牌> | docker login ghcr.io -u <你的用户名
 | `BLOCK_RETENTION_DAYS` | `30` | 拦截记录保留天数 |
 | `IPTABLES_LOG` | `/var/log/iptables.log` | 可选的 iptables 日志文件 |
 | `GEO_ENABLED` | `1` | 是否显示 IP 归属地；`0` 关闭全部归属地查询 |
-| `GEO_AUTO_DOWNLOAD` | `1` | 离线库缺失时自动下载（约 11 MB，写入 `/data`，仅一次） |
+| `GEO_AUTO_DOWNLOAD` | `1` | 离线库缺失时自动下载（ip2region 11 MB + GeoLite2 50 MB，仅一次） |
+| `GEO_GEOLITE2` | `1` | 是否启用 GeoLite2（境外城市 + IPv6）；`0` 关闭可省 50 MB |
+| `GEO_GEOLITE2_PATH` | 空 | 手动指定 mmdb 文件或目录；留空自动查找 `/data`、`/opt/geo` |
+| `GEO_GEOLITE2_URL` | 空 | 自定义 GeoLite2 下载直链（默认用内置镜像） |
+| `GEO_IP2REGION_URL` | 空 | 自定义 ip2region 下载直链（默认用内置镜像） |
 | `GEO_ONLINE` | `1` | 离线库未收录的公网 IP（含 IPv6）是否在线补查（ip-api / ipwho.is）；`0` = 完全离线 |
 | `GEO_ONLINE_TIMEOUT` | `3` | 在线补查超时（秒） |
 | `GEO_DB_PATH` | 空 | 手动指定 xdb 文件或目录；留空自动查找 `/data`、`/opt/geo` |
@@ -314,7 +460,7 @@ volumes:
 ## 七、隐私与安全
 
 - 所有数据只存在本机 `./data/traffic.db`，不上传、无遥测。
-- 归属地默认走**本地离线库**，不产生任何外部请求。只有当某个公网 IP 不在离线库中、且 `GEO_ONLINE=1`（默认开启）时，才会把这一个 IP 发到 `ip-api.com` / `ipwho.is` 换取省市信息；介意可设 `GEO_ONLINE=0`，此时 IPv6 归属地会显示为空。
+- 归属地默认走**本地离线库**，不产生任何外部请求。只有当某个公网 IP 两个库都没收录、且 `GEO_ONLINE=1`（默认开启）时，才会把这一个 IP 发到 `ip-api.com` / `ipwho.is` 换取省市信息；介意可设 `GEO_ONLINE=0`，此时极少数未收录的 IP 会显示为空（IPv6 由 GeoLite2 离线解析，不受影响）。
 - 只记录五元组和字节数，**不抓取任何包内容**（不解析 HTTP 正文、账号密码等）。
 - 看板默认无登录认证，**不要直接暴露到公网**。只在局域网访问，或放在反向代理 + Basic Auth 后面。
 
@@ -345,8 +491,8 @@ volumes:
 
 **归属地显示空白或「未知」？**
 1. 该 IP 是内网地址（已有「内网」标签，不再重复显示归属地）；
-2. 是 IPv6，而离线库只有 IPv4——需要 `GEO_ONLINE=1` 走在线补查；
-3. 离线库没下载成功：看「采集状态 → IP 归属地库」，或在有网的机器上 `python3 scripts/fetch_geoip.py --dir ./data` 后重启容器。
+2. 是 IPv6 而 `GEO_GEOLITE2=0`——设回 `1` 并下载 mmdb 即可离线解析 IPv6；
+3. 离线库没下载成功：看「采集状态 → IP 归属地库」，或在有网的机器上 `python3 scripts/fetch_geoip.py --dir ./data --all` 后重启容器。
 
 **归属地会不会拖慢看板？**
 不会。离线查询是内存 mmap 二分，单次微秒级；结果写入 SQLite 并在内存缓存，同一个 IP 只查一次。在线补查在后台线程做，不阻塞页面刷新。

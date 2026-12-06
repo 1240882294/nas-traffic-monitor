@@ -19,9 +19,11 @@ RUN pip install --no-cache-dir -i ${PIP_INDEX_URL} -r requirements.txt
 COPY app ./app
 COPY scripts ./scripts
 
-# 预置 IP 归属地离线库（ip2region，约 11 MB）。
+# 预置 IP 归属地离线库：
+#   ip2region_v4.xdb 约 11 MB，国内省市中文名完整
+#   GeoLite2-City.mmdb 约 50 MB，国外城市与 IPv6 更准
 # 下载失败不影响构建：容器启动后会在 /data 下自动重试，或改用在线补查。
-RUN python scripts/fetch_geoip.py --dir /opt/geo || echo "warn: 归属地离线库未预置，运行时将自动下载"
+RUN python scripts/fetch_geoip.py --dir /opt/geo --all || echo "warn: 归属地离线库未预置，运行时将自动下载"
 
 RUN mkdir -p /data
 

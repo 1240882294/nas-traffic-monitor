@@ -76,8 +76,9 @@ services:
 
       # ---- IP 归属地（选项，默认即可）----
       GEO_ENABLED: "1"          # 1 = 显示 IP 所属省市与运营商
-      GEO_AUTO_DOWNLOAD: "1"    # 1 = 离线库缺失时自动下载（约 11 MB，仅一次）
-      GEO_ONLINE: "1"           # 1 = 离线库没收录的 IP 在线补查；0 = 完全离线
+      GEO_AUTO_DOWNLOAD: "1"    # 1 = 缺失时自动下载（ip2region 11 MB + GeoLite2 50 MB）
+      GEO_GEOLITE2: "1"         # 1 = 启用 GeoLite2：境外城市更准、支持 IPv6；0 = 省 50 MB
+      GEO_ONLINE: "1"           # 1 = 两个库都没收录时在线补查；0 = 完全离线
 
     volumes:
       # ★★★ 只有这一行需要修改：左边换成你的目录，右边保持 /data ★★★
@@ -117,7 +118,8 @@ services:
 | `SEED_DEMO` | 是否灌入演示数据 | 正式使用必须是 `"0"` |
 | `GEO_ENABLED` | 是否显示 IP 归属地 | 默认 `"1"`；设为 `"0"` 彻底关闭 |
 | `GEO_AUTO_DOWNLOAD` | 离线库缺失时自动下载 | 默认 `"1"`；纯内网无法出网时设 `"0"`，改用离线放入 |
-| `GEO_ONLINE` | 离线库未收录的 IP 在线补查 | 默认 `"1"`；介意 IP 外发设 `"0"`（IPv6 归属地将为空） |
+| `GEO_GEOLITE2` | 是否启用 GeoLite2 | 默认 `"1"`；设 `"0"` 可省 50 MB，但境外城市与 IPv6 归属地会退化 |
+| `GEO_ONLINE` | 两个库都没收录时在线补查 | 默认 `"1"`；介意 IP 外发设 `"0"`，极少数 IP 会显示为空 |
 | `volumes` 左值 | **宿主机数据目录** | ★ 必须改成你自己的路径 |
 | `logging` | 限制容器日志体积 | 建议保留，防止写满系统盘 |
 
@@ -172,7 +174,18 @@ docker ps --filter name=nas-traffic-monitor
 
 ---
 
-## 五、常见问题
+## 五、更新地址库
+
+IP 段每月都在变，建议隔几个月更新一次（在 NAS 的 SSH 里执行）：
+
+```bash
+docker exec -it nas-traffic-monitor python scripts/fetch_geoip.py --dir /data --all --force
+docker restart nas-traffic-monitor
+```
+
+`--all` 会同时更新 ip2region（11 MB）和 GeoLite2（50 MB）；`--lib ip2region` 只更新前者。下载慢时可先在有网的电脑上跑同一条命令（`--dir ./data`），再把两个文件丢进 `/volume1/docker/monitor/data`，重启容器即可——容器优先加载 `/data` 下的库。
+
+## 六、常见问题
 
 **拉取镜像报 `denied` / `unauthorized`**
 

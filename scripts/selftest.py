@@ -201,7 +201,8 @@ def test_geo():
 
     r = GeoResolver()
     for ip, want in (("192.168.1.10", "局域网"), ("127.0.0.1", "本机"),
-                     ("169.254.1.1", "链路本地"), ("100.64.0.1", "运营商内网")):
+                     ("169.254.1.1", "链路本地"), ("100.64.0.1", "运营商内网"),
+                     ("203.0.113.45", "文档地址"), ("198.18.0.1", "基准测试")):
         item = r.lookup(ip)
         check(f"{ip} 判定为{want}", item["kind"] == "private" and item["label"] == want,
               f"{item['kind']}/{item['label']}")
@@ -214,6 +215,14 @@ def test_geo():
     item = r.lookup("223.5.5.5")
     check("离线库可查询公网 IP", item["kind"] == "public" and "阿里" in item["label"], str(item))
     check("离线库状态可读", r.status()["ready"] and r.status()["size"] > 0, str(r.status()))
+    if r._mmdb is not None:
+        item = r.lookup("45.155.205.233")
+        check("GeoLite2 负责境外地址", item["source"] in ("geolite2", "merged")
+              and "俄罗斯" in item["label"], f"{item['source']}/{item['label']}")
+        item = r.lookup("2a00:1450:4001:80f::200e")
+        check("GeoLite2 支持 IPv6", item["kind"] == "public" and item["label"], str(item))
+    else:
+        print("  · 跳过 GeoLite2 测试（未找到 mmdb）")
 
 
 if __name__ == "__main__":
