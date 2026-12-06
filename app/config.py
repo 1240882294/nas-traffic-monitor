@@ -55,10 +55,23 @@ FLOW_IDLE_TCP = _env_float("FLOW_IDLE_TCP", 300.0)
 FLOW_IDLE_UDP = _env_float("FLOW_IDLE_UDP", 60.0)
 
 # ---- 存储 ----------------------------------------------------------------
+# 数据库放在挂载卷里就是持久化；容器重建、镜像升级都不会丢
 DB_PATH = _env("DB_PATH", "/data/traffic.db")
-RETENTION_DAYS = _env_int("RETENTION_DAYS", 7)
-SERIES_RETENTION_DAYS = _env_int("SERIES_RETENTION_DAYS", 30)
-BLOCK_RETENTION_DAYS = _env_int("BLOCK_RETENTION_DAYS", 30)
+
+# 明细保留小时数：连接记录（IP + 端口）、被拒记录、分钟序列都按这个时长回滚，
+# 到点即删，所以“最近 48 小时”可以精确回溯谁在什么时候用了哪个端口。
+DETAIL_HOURS = _env_int("DETAIL_HOURS", 48)
+
+# 汇总保留天数：按天/按月归档的流量总量，滚动保留 90 天（约三个月），
+# 更早的一天会被自动覆盖，磁盘占用恒定不会一直涨。
+SUMMARY_DAYS = _env_int("SUMMARY_DAYS", 90)
+
+# 兼容 1.3 及更早版本的 RETENTION_DAYS / BLOCK_RETENTION_DAYS / SERIES_RETENTION_DAYS：
+# 旧 .env 不改也能启动，取值折算成小时（最多按 48 小时算的上限不强制）。
+if "DETAIL_HOURS" not in os.environ:
+    _legacy = _env_int("RETENTION_DAYS", 0)
+    if _legacy:
+        DETAIL_HOURS = _legacy * 24
 
 # ---- 服务 ----------------------------------------------------------------
 HOST = _env("HOST", "0.0.0.0")

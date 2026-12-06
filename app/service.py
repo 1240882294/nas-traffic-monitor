@@ -42,6 +42,9 @@ class Service:
             if seed_if_empty(self.store):
                 log.info("已写入演示数据（SEED_DEMO=1）")
         self._prime_history()
+        backfilled = self.store.backfill_daily()
+        if backfilled:
+            log.info("已从分钟序列回填日汇总：%d 行", backfilled)
         self.geo.start()
         self.sniffer.start()
         self.logwatch.start()

@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import datetime as dt
 import random
 import time
 
@@ -117,6 +118,24 @@ def seed_if_empty(store) -> bool:
             series.append((bucket, direction, "udp", int(total * 0.12), int(total * 0.12 / 900)))
     store.add_series(series)
 
+    # 日汇总：近 40 天的历史归档（明细早已滚出 48 小时窗口，只剩总量）
+    daily = []
+    stats = []
+    for i in range(40, 0, -1):
+        d = (dt.date.today() - dt.timedelta(days=i)).isoformat()
+        wave = 1 + 0.4 * ((i % 7) / 7)
+        base_in = int((28 + i % 6 * 5) * 1024 ** 3 * wave * rnd.uniform(0.6, 1.35))
+        base_out = int((7 + i % 4 * 2) * 1024 ** 3 * wave * rnd.uniform(0.55, 1.5))
+        lan_ratio = rnd.uniform(0.40, 0.62)
+        for direction, total in (("inbound", base_in), ("outbound", base_out),
+                                 ("lan_in", int(base_in * lan_ratio)),
+                                 ("lan_out", int(base_out * lan_ratio))):
+            daily.append((d, direction, "tcp", int(total * 0.86), int(total * 0.86 / 1400)))
+            daily.append((d, direction, "udp", int(total * 0.11), int(total * 0.11 / 900)))
+            daily.append((d, direction, "icmp", int(total * 0.03), int(total * 0.03 / 120)))
+        stats.append((d, rnd.randint(120, 480), rnd.randint(0, 26)))
+    store.seed_daily(daily, stats)
+
     for i, (ip, port, proto, service, hits, reason) in enumerate([
         ("45.155.205.233", 22, "tcp", "SSH", 18, "无回应(可能被防火墙丢弃)"),
         ("45.155.205.233", 445, "tcp", "SMB", 9, "无回应(可能被防火墙丢弃)"),
@@ -130,7 +149,8 @@ def seed_if_empty(store) -> bool:
         ts = now - 300 - i * 420
         store.add_blocked({
             "ts": ts, "proto": proto, "src_ip": ip, "src_port": 40000 + i * 137,
-            "dst_port": port, "service": service, "reason": reason, "iface": "eth0",
+            "dst_ip": nas, "dst_port": port, "direction": "inbound",
+            "service": service, "reason": reason, "iface": "eth0",
         })
         if hits > 1:
             with store.lock:

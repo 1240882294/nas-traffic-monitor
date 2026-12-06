@@ -29,7 +29,8 @@ services:
       PORT: ${PORT:-8787}
       DB_PATH: /data/traffic.db
       EXTRA_LOCAL_NETS: ${EXTRA_LOCAL_NETS:-}
-      RETENTION_DAYS: ${RETENTION_DAYS:-7}
+      DETAIL_HOURS: ${DETAIL_HOURS:-48}
+      SUMMARY_DAYS: ${SUMMARY_DAYS:-90}
       SEED_DEMO: ${SEED_DEMO:-0}
       IPTABLES_LOG: /var/log/iptables.log
 

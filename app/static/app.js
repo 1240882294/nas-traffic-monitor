@@ -15,7 +15,26 @@ const state = {
   meta: null,
   hover: -1,
   loading: false,
+  summary: { period: 'day', key: '', data: null, loading: false },
 };
+
+const WEEK = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+/* 日期框的 min/max 随「按天 / 按月」切换，避免月份选择器拿到非法边界 */
+function syncDateBounds() {
+  const input = $('#sumDate');
+  const ret = (state.meta && state.meta.retention) || {};
+  if (!input || !ret.summary_days) return;
+  const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const now = new Date();
+  const first = new Date();
+  first.setDate(first.getDate() - ret.summary_days);
+  const month = state.summary.period === 'month';
+  input.min = month ? iso(first).slice(0, 7) : iso(first);
+  input.max = month ? iso(now).slice(0, 7) : iso(now);
+  input.type = month ? 'month' : 'date';
+  if (!input.value) input.value = month ? iso(now).slice(0, 7) : iso(now);
+}
 
 const RANGE_LABEL = { '15m': '近 15 分钟', '1h': '近 1 小时', '6h': '近 6 小时', '24h': '近 24 小时' };
 const SCOPE_LABEL = { all: '全部网络', lan: '仅内网', wan: '仅公网' };
@@ -127,6 +146,20 @@ async function fetchMeta() {
     const addr = Object.entries(state.meta.local_addrs || {})
       .map(([k, v]) => `${k}: ${v.join(' / ')}`).join(' · ');
     $('#footRight').textContent = addr ? `本机地址 ${addr}` : '';
+
+    const ret = state.meta.retention || {};
+    if (ret.summary_days) {
+      $('#sumDays').textContent = ret.summary_days;
+      $('#detailHours').textContent = ret.detail_hours;
+      $('#footDetail').textContent = ret.detail_hours;
+      syncDateBounds();
+    }
+    const st = state.meta.storage || {};
+    if (st.path && $('#capDb')) {
+      const mb = (st.size || 0) / 1048576;
+      $('#capDb').textContent = mb >= 1 ? mb.toFixed(1) + ' MB' : Math.round((st.size || 0) / 1024) + ' KB';
+      $('#capDb').title = st.path + (st.oldest ? ` · 归档始于 ${st.oldest}` : '');
+    }
   } catch (e) { /* 忽略 */ }
 }
 
@@ -493,7 +526,7 @@ const FLOW_HEAD = `<tr>
 </tr>`;
 
 const BLOCK_HEAD = `<tr>
-  <th>最后尝试</th><th>来源 IP</th><th>目标端口</th><th>协议</th>
+  <th>最后尝试</th><th>方向</th><th>对端 IP</th><th>端口</th><th>协议</th>
   <th>服务</th><th>原因</th><th class="num">尝试次数</th>
 </tr>`;
 
@@ -513,19 +546,25 @@ function renderTable(d) {
   if (isBlocked) {
     const rows = d.blocked || [];
     if (!rows.length) {
-      body.innerHTML = `<tr class="empty-row"><td colspan="7"><span class="big">没有被拦截的访问</span>最近 24 小时内没有检测到被丢弃或被拒绝的外网访问</td></tr>`;
+      body.innerHTML = `<tr class="empty-row"><td colspan="8"><span class="big">没有被拦截的访问</span>最近 48 小时内没有检测到被丢弃或被拒绝的访问</td></tr>`;
     } else {
-      body.innerHTML = rows.map((b) => `<tr>
+      body.innerHTML = rows.map((b) => {
+        const outbound = b.direction === 'outbound';
+        const peer = b.peer_ip || (outbound ? b.dst_ip : b.src_ip) || '';
+        const dir = outbound ? { cls: 'out', text: '↑ 出站' } : { cls: 'in', text: '↓ 入站' };
+        return `<tr>
         <td class="mono-time">${fmtDateTime(b.ts)}</td>
-        <td>${ipCell(b.src_ip, b.src_port, b.geo)}</td>
-        <td class="port-cell">${b.dst_port}</td>
+        <td><span class="dir ${dir.cls}">${dir.text}</span></td>
+        <td>${ipCell(peer, 0, b.geo)}</td>
+        <td class="port-cell">${b.src_port || 0} <span class="arrow">→</span> ${b.dst_port || 0}</td>
         <td><span class="proto ${esc(b.proto)}">${esc((b.proto || '').toUpperCase())}</span></td>
         <td><span class="svc">${esc(b.service || '未知')}</span></td>
         <td><span class="status ${b.reason && b.reason.includes('RST') ? 'refused' : 'blocked'}"><i></i>${esc(b.reason || '被拦截')}</span></td>
         <td class="num total">×${fmtNum(b.hits)}</td>
-      </tr>`).join('');
+      </tr>`;
+      }).join('');
     }
-    $('#tableInfo').innerHTML = `共 <b>${fmtNum(rows.length)}</b> 条拦截记录（最近 24 小时）`;
+    $('#tableInfo').innerHTML = `共 <b>${fmtNum(rows.length)}</b> 条被拒记录（最近 48 小时）· 含入站与出站`;
     return;
   }
 
@@ -554,6 +593,122 @@ function renderTable(d) {
     }).join('');
   }
   $('#tableInfo').innerHTML = `显示 <b>${fmtNum(rows.length)}</b> 条连接 · 当前条件共 <b>${fmtNum(d.summary.window_conns)}</b> 条 · ${SCOPE_LABEL[state.scope] || ''}`;
+}
+
+/* ---------------------------------------------------------------- summary */
+async function refreshSummary() {
+  if (state.summary.loading) return;
+  state.summary.loading = true;
+  const p = new URLSearchParams({ period: state.summary.period, limit: '400' });
+  try {
+    const res = await fetch('/api/summary?' + p.toString(), { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    renderSummary(await res.json());
+  } catch (e) {
+    $('#sumInfo').textContent = '汇总加载失败，稍后自动重试';
+  } finally {
+    state.summary.loading = false;
+  }
+}
+
+function renderSummary(d) {
+  state.summary.data = d;
+  const rows = d.rows || [];
+  const ret = d.retention || {};
+  if (ret.summary_days) {
+    $('#sumDays').textContent = ret.summary_days;
+    $('#detailHours').textContent = ret.detail_hours;
+    $('#footDetail').textContent = ret.detail_hours;
+  }
+
+  if (!rows.length) {
+    $('#sumBody').innerHTML = `<tr><td colspan="7"><div class="empty small">还没有汇总记录，产生流量后这里会自动按天归档</div></td></tr>`;
+    $('#sumStrip').innerHTML = '<div class="empty small">暂无汇总数据</div>';
+    $('#sumInfo').textContent = '—';
+    return;
+  }
+
+  const known = rows.some((r) => r.key === state.summary.key);
+  if (!known) state.summary.key = rows[0].key;
+
+  const maxV = Math.max(1, ...rows.map((r) => Math.max(r.inbound, r.outbound)));
+  $('#sumBody').innerHTML = rows.map((r) => {
+    const sel = r.key === state.summary.key;
+    const isDay = d.period === 'day';
+    const main = isDay ? r.key.slice(5) : r.key;
+    const sub = isDay ? WEEK[new Date(r.key + 'T00:00:00').getDay()] : '月汇总';
+    const total = r.total || 0;
+    const splitIn = total ? (r.inbound / total) * 100 : 0;
+    const lan = (r.lan_in || 0) + (r.lan_out || 0);
+    return `<tr data-key="${esc(r.key)}" class="${sel ? 'sel' : ''}${isDay && r.detail === false ? ' dim' : ''}">
+      <td class="day"><b>${esc(main)}</b><span>${sub}</span></td>
+      <td class="num"><span class="v ${r.inbound ? 'in' : 'zero'}">${r.inbound ? fmtBytes(r.inbound) : '—'}</span></td>
+      <td class="num"><span class="v ${r.outbound ? 'out' : 'zero'}">${r.outbound ? fmtBytes(r.outbound) : '—'}</span></td>
+      <td class="num"><span class="v">${total ? fmtBytes(total) : '—'}</span>
+        <span class="sum-split"><i class="in" style="width:${splitIn.toFixed(1)}%"></i><i class="out" style="width:${(100 - splitIn).toFixed(1)}%"></i></span></td>
+      <td class="num"><span class="v ${lan ? '' : 'zero'}">${lan ? fmtBytes(lan) : '—'}</span></td>
+      <td class="num"><span class="muted-num">${fmtNum(r.conns)}</span></td>
+      <td class="num"><span class="${r.blocked ? 'bad-num' : 'muted-num'}">${fmtNum(r.blocked)}</span></td>
+    </tr>`;
+  }).join('');
+
+  const sel = rows.find((r) => r.key === state.summary.key) || rows[0];
+  renderSumStrip(sel, d);
+  const newest = rows[0].key;
+  const oldest = rows[rows.length - 1].key;
+  $('#sumInfo').innerHTML = `共 <b>${fmtNum(rows.length)}</b> ${d.period === 'day' ? '天' : '个月'} ·
+    区间合计 <b>${fmtBytes((d.totals || {}).total || 0)}</b> ·
+    <b>${esc(oldest)}</b> 至 <b>${esc(newest)}</b>`;
+}
+
+function renderSumStrip(r, d) {
+  if (!r) return;
+  const total = r.total || 1;
+  const parts = [['tcp', r.tcp || 0], ['udp', r.udp || 0], ['icmp', r.icmp || 0], ['other', r.other || 0]]
+    .filter((p) => p[1] > 0);
+  const segs = parts.map(([k, v]) =>
+    `<i class="${k}" style="width:${((v / total) * 100).toFixed(2)}%"></i>`).join('');
+  const legend = parts.map(([k, v]) =>
+    `<span><i style="background:${PROTO_COLOR[k] || PROTO_COLOR.other}"></i>${k.toUpperCase()} ${fmtBytes(v)}</span>`).join('');
+
+  const isDay = d.period === 'day';
+  const traceable = isDay && r.detail !== false;
+  const sub = isDay
+    ? `${WEEK[new Date(r.key + 'T00:00:00').getDay()]} · ${traceable ? '明细可追溯' : '明细已滚出 48 小时窗口'}`
+    : '月度汇总 · 该月全部流量';
+
+  $('#sumStrip').innerHTML = `
+    <div class="sum-key">
+      <b>${esc(r.key)}</b>
+      <span class="${traceable ? 'tag-detail' : ''}">${esc(sub)}</span>
+    </div>
+    <div class="sum-nums">
+      <div><span class="lbl in">入站</span><b>${fmtBytes(r.inbound)}</b></div>
+      <div><span class="lbl out">出站</span><b>${fmtBytes(r.outbound)}</b></div>
+      <div><span class="lbl">合计</span><b>${fmtBytes(r.total)}</b></div>
+      <div><span class="lbl lan">内网</span><b>${fmtBytes((r.lan_in || 0) + (r.lan_out || 0))}</b></div>
+    </div>
+    <div class="sum-side">
+      <div class="proto-mini">${segs || '<i class="other" style="width:100%;opacity:.25"></i>'}</div>
+      <div class="proto-legend-mini">${legend || '<span>暂无协议数据</span>'}</div>
+      <div class="sum-meta">连接 <b>${fmtNum(r.conns)}</b> 条 · 拦截 <b>${fmtNum(r.blocked)}</b> 次</div>
+    </div>`;
+}
+
+function pickSumRow(key, scroll) {
+  const d = state.summary.data;
+  if (!d) return;
+  const row = (d.rows || []).find((r) => r.key === key);
+  if (!row) {
+    toast(`没有 ${key} 的记录，可能已超出 ${(d.retention || {}).summary_days || 90} 天保留期`);
+    return;
+  }
+  state.summary.key = key;
+  renderSummary(d);
+  if (scroll) {
+    const el = $(`#sumBody tr[data-key="${key}"]`);
+    if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
 }
 
 /* ----------------------------------------------------------------- events */
@@ -617,6 +772,34 @@ function bindEvents() {
     state.paused = !state.paused;
     $('#pauseBtn').textContent = state.paused ? '继续' : '暂停';
     setLive(state.paused ? 'paused' : 'ok');
+  });
+
+  $('#periodSeg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-period]');
+    if (!btn || btn.dataset.period === state.summary.period) return;
+    $$('#periodSeg button').forEach((b) => b.classList.toggle('on', b === btn));
+    state.summary.period = btn.dataset.period;
+    state.summary.key = '';
+    $('#sumDate').value = '';
+    syncDateBounds();
+    refreshSummary();
+  });
+
+  $('#sumDate').addEventListener('change', (e) => {
+    const v = e.target.value;
+    if (!v) return;
+    pickSumRow(state.summary.period === 'month' ? v.slice(0, 7) : v, true);
+  });
+
+  $('#sumBody').addEventListener('click', (e) => {
+    const tr = e.target.closest('tr[data-key]');
+    if (tr) pickSumRow(tr.dataset.key, false);
+  });
+
+  $('#sumExport').addEventListener('click', () => {
+    const p = new URLSearchParams({ tab: 'summary', period: state.summary.period });
+    window.location.href = '/api/export.csv?' + p.toString();
+    toast('正在导出汇总表');
   });
 
   $('#exportBtn').addEventListener('click', () => {
@@ -703,6 +886,7 @@ function readUrlState() {
   readUrlState();
   bindEvents();
   await fetchMeta();
-  await refresh();
+  await Promise.all([refresh(), refreshSummary()]);
   setInterval(() => { if (!state.paused) refresh(); }, 2000);
+  setInterval(() => { if (!state.paused) refreshSummary(); }, 30000);
 })();

@@ -9,6 +9,7 @@ import os
 import socket
 import struct
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -185,8 +186,112 @@ def test_iptables_log():
     check("忽略非拦截日志", parse_line("foo SRC=1.2.3.4 DPT=80 PROTO=TCP ACCEPT") is None)
 
 
+def test_summary():
+    print("\n[8] 日/月汇总与滚动清理")
+    import tempfile
+    from datetime import date, timedelta
+
+    from app.storage import Store
+
+    tmp = tempfile.mkdtemp()
+    st = Store(os.path.join(tmp, "selftest.db"))
+    now = time.time()
+    minute = int(now // 60 * 60) - 3600
+    st.add_series([(minute, "inbound", "tcp", 1000, 2),
+                   (minute, "outbound", "tcp", 400, 1),
+                   (minute, "lan_in", "tcp", 600, 1)])
+    today = date.today().isoformat()
+    rows = st.summary("day")
+    row = next((r for r in rows if r["key"] == today), None)
+    check("当天汇总自动生成", row is not None, str(rows))
+    check("入站/出站分开累计", bool(row) and row["inbound"] == 1000 and row["outbound"] == 400, str(row))
+    check("内网流量单独记录", bool(row) and row["lan_in"] == 600, str(row))
+    check("协议分布不含内网重复计数", bool(row) and row["tcp"] == 1400, str(row))
+
+    months = st.summary("month")
+    check("月视图由天折叠",
+          any(m["key"] == today[:7] and m["inbound"] == 1000 for m in months), str(months))
+
+    flow = {"key": "k1", "proto": "tcp", "client_ip": "5.6.7.8", "client_port": 40000,
+            "server_ip": "192.168.1.10", "server_port": 443, "direction": "inbound",
+            "scope": "wan", "service": "HTTPS", "status": "established", "iface": "eth0",
+            "bytes_in": 10, "bytes_out": 20, "pkts_in": 1, "pkts_out": 1,
+            "first_seen": now, "last_seen": now}
+    st.upsert_flows([flow])
+    st.upsert_flows([flow])
+    row = next((r for r in st.summary("day") if r["key"] == today), None)
+    check("连接数只统计新连接", bool(row) and row["conns"] == 1, str(row))
+
+    st.add_blocked({"ts": now, "proto": "tcp", "src_ip": "45.1.1.1", "src_port": 5000,
+                    "dst_ip": "192.168.1.10", "dst_port": 445, "direction": "inbound",
+                    "service": "SMB", "reason": "拒绝连接(RST)"})
+    st.add_blocked({"ts": now, "proto": "tcp", "src_ip": "192.168.1.10", "src_port": 50111,
+                    "dst_ip": "5.6.7.8", "dst_port": 443, "direction": "outbound",
+                    "service": "HTTPS", "reason": "拒绝连接(RST)"})
+    blocked = st.query_blocked(now - 60)
+    check("被拒记录带方向与对端 IP",
+          len(blocked) == 2 and all(b["direction"] for b in blocked), str(blocked[:1]))
+    tops = st.top_blocked(now - 3600)
+    check("出站被拒按对端 IP 统计", any(t["ip"] == "5.6.7.8" for t in tops), str(tops))
+    row = next((r for r in st.summary("day") if r["key"] == today), None)
+    check("被拒次数进入当天汇总", bool(row) and row["blocked"] == 2, str(row))
+
+    old_day = (date.today() - timedelta(days=100)).isoformat()
+    mid_day = (date.today() - timedelta(days=3)).isoformat()
+    st.seed_daily([(old_day, "inbound", "tcp", 999, 1),
+                   (mid_day, "inbound", "tcp", 777, 1)],
+                  [(old_day, 5, 1), (mid_day, 2, 0)])
+    st.add_series([(int(now) - 3 * 86400, "inbound", "udp", 50, 1)])
+    st.prune(now)
+    rows = st.summary("day")
+    check("超过 90 天的汇总被覆盖", all(r["key"] != old_day for r in rows), str(rows[:2]))
+    check("48 小时内的日汇总仍在", any(r["key"] == mid_day for r in rows), str(rows[:3]))
+    with st.lock:
+        left = st.conn.execute("SELECT COUNT(*) AS c FROM series WHERE bucket < ?",
+                               (int(now) - 48 * 3600,)).fetchone()["c"]
+        flows_left = st.conn.execute("SELECT COUNT(*) AS c FROM flows").fetchone()["c"]
+    check("超过 48 小时的分钟序列被清理", left == 0, str(left))
+    check("48 小时内的连接仍可追溯", flows_left == 1, str(flows_left))
+    st.close()
+
+
+def test_migrate():
+    print("\n[9] 旧版数据库升级")
+    import sqlite3
+    import tempfile
+
+    from app.storage import Store
+
+    tmp = tempfile.mkdtemp()
+    path = os.path.join(tmp, "old.db")
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+    CREATE TABLE flows (
+        key TEXT PRIMARY KEY, proto TEXT, client_ip TEXT, client_port INTEGER,
+        server_ip TEXT, server_port INTEGER, direction TEXT, service TEXT,
+        status TEXT, iface TEXT, bytes_in INTEGER, bytes_out INTEGER,
+        pkts_in INTEGER, pkts_out INTEGER, first_seen REAL, last_seen REAL);
+    CREATE TABLE blocked (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, first_ts REAL NOT NULL, ts REAL NOT NULL,
+        proto TEXT, src_ip TEXT, src_port INTEGER, dst_port INTEGER, service TEXT,
+        reason TEXT, iface TEXT, hits INTEGER DEFAULT 1);
+    INSERT INTO blocked (first_ts, ts, proto, src_ip, src_port, dst_port, service, reason, hits)
+        VALUES (1, 1, 'tcp', '1.2.3.4', 5000, 22, 'SSH', '旧记录', 3);
+    """)
+    conn.commit()
+    conn.close()
+
+    st = Store(path)
+    cols = {r["name"] for r in st.conn.execute("PRAGMA table_info(blocked)")}
+    check("旧库自动补 direction / dst_ip 列", "direction" in cols and "dst_ip" in cols, str(cols))
+    rows = st.query_blocked(0)
+    check("旧记录默认按入站解读", rows and rows[0]["direction"] == "inbound", str(rows[:1]))
+    check("升级后汇总表可用", st.summary("day") == [], str(st.summary("day")))
+    st.close()
+
+
 def test_geo():
-    print("\n[8] IP 归属地")
+    print("\n[10] IP 归属地")
     from app.geoip import (GeoResolver, db_candidates, format_region,
                            format_zxipv6, zx_candidates)
 
@@ -245,6 +350,8 @@ if __name__ == "__main__":
     test_scope()
     test_series()
     test_iptables_log()
+    test_summary()
+    test_migrate()
     test_geo()
     print(f"\n结果：{PASS} 通过，{FAIL} 失败")
     sys.exit(1 if FAIL else 0)

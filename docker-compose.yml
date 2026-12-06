@@ -30,7 +30,10 @@ services:
       DB_PATH: /data/traffic.db
       # 额外的内网网段（例如 VPN、旁路镜像网段），逗号分隔 CIDR
       EXTRA_LOCAL_NETS: ${EXTRA_LOCAL_NETS:-}
-      RETENTION_DAYS: ${RETENTION_DAYS:-7}
+      # 明细保留 48 小时：IP、端口、被拒记录都可回溯两天
+      DETAIL_HOURS: ${DETAIL_HOURS:-48}
+      # 汇总（按天/按月）保留 90 天，到点自动覆盖
+      SUMMARY_DAYS: ${SUMMARY_DAYS:-90}
       # 1 = 首次启动写入演示数据，仅用于预览界面
       SEED_DEMO: ${SEED_DEMO:-0}
       # 可选：宿主机 iptables LOG 文件，用于精确识别被丢弃的访问

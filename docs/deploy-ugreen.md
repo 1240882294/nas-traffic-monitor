@@ -34,7 +34,9 @@ compose 文件里 **95% 的内容可以直接照抄**，唯一必须按你机器
 | unRAID | `/mnt/user/appdata/nas-traffic-monitor/data` |
 | 普通 Linux | `/opt/nas-traffic-monitor/data` |
 
-> 目录不需要提前创建，Docker 会自动建；但建议先建好，方便你在文件管理器里看到 `traffic.db` 逐渐变大。
+> 目录不需要提前创建，Docker 会自动建；建议先建好，方便在文件管理器里看到 `traffic.db`。
+>
+> **数据保留**：连接与端口的明细保留 48 小时、日月汇总保留 90 天，过期自动删除，所以 `traffic.db` 会稳定在几十 MB 左右，不会越跑越大。想查更早的日期，看页面中部的「流量汇总」即可。
 
 ---
 
@@ -68,8 +70,10 @@ services:
       DB_PATH: /data/traffic.db
       # 额外视为“内网”的网段（VPN、旁路镜像口），多个用逗号分隔；不需要就留空
       EXTRA_LOCAL_NETS: ""
-      # 连接明细保留天数
-      RETENTION_DAYS: "7"
+      # 明细（连接 IP、端口、被拒记录）保留 48 小时
+      DETAIL_HOURS: "48"
+      # 日/月汇总保留 90 天，更早的自动覆盖
+      SUMMARY_DAYS: "90"
       # 1 = 首次启动写入演示数据，仅用于预览界面；正式使用保持 0
       SEED_DEMO: "0"
       IPTABLES_LOG: /var/log/iptables.log
@@ -114,7 +118,8 @@ services:
 | `CAPTURE_IFACES` | 抓哪张网卡 | 先 `auto`，失败再写 `eth0` |
 | `PORT` | Web 端口 | 被占用时改，如 `"18787"` |
 | `DB_PATH` | 容器内数据库路径 | 与 `/data` 绑定，不要单独改 |
-| `RETENTION_DAYS` | 明细保留天数 | 磁盘紧张可改 `3` |
+| `DETAIL_HOURS` | 明细（IP、端口、被拒记录）保留小时数 | 默认 `"48"`，想多看几天可设 `"72"` |
+| `SUMMARY_DAYS` | 日/月汇总保留天数 | 默认 `"90"`，磁盘紧张可改 `"60"` |
 | `SEED_DEMO` | 是否灌入演示数据 | 正式使用必须是 `"0"` |
 | `GEO_ENABLED` | 是否显示 IP 归属地 | 默认 `"1"`；设为 `"0"` 彻底关闭 |
 | `GEO_AUTO_DOWNLOAD` | 离线库缺失时自动下载 | 默认 `"1"`；纯内网无法出网时设 `"0"`，改用离线放入 |

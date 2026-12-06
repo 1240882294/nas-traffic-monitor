@@ -1,10 +1,11 @@
-"""SQLite 持久化：连接明细、被拦截记录、分钟级流量序列。"""
+"""SQLite 持久化：连接明细（48h）、被拒记录（48h）、分钟序列（48h）、日/月汇总（90d）。"""
 from __future__ import annotations
 
 import os
 import sqlite3
 import threading
 import time
+from datetime import date, datetime, timedelta
 
 from . import config as cfg
 
@@ -30,7 +31,6 @@ CREATE TABLE IF NOT EXISTS flows (
 );
 CREATE INDEX IF NOT EXISTS idx_flows_last ON flows(last_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_flows_dir ON flows(direction, last_seen DESC);
-CREATE INDEX IF NOT EXISTS idx_flows_scope ON flows(scope, last_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_flows_client ON flows(client_ip);
 CREATE INDEX IF NOT EXISTS idx_flows_server ON flows(server_ip);
 
@@ -41,7 +41,9 @@ CREATE TABLE IF NOT EXISTS blocked (
     proto     TEXT,
     src_ip    TEXT,
     src_port  INTEGER,
+    dst_ip    TEXT,
     dst_port  INTEGER,
+    direction TEXT NOT NULL DEFAULT 'inbound',
     service   TEXT,
     reason    TEXT,
     iface     TEXT,
@@ -59,6 +61,25 @@ CREATE TABLE IF NOT EXISTS series (
     PRIMARY KEY (bucket, direction, proto)
 );
 CREATE INDEX IF NOT EXISTS idx_series_bucket ON series(bucket);
+
+-- 按天累计的总量：由分钟序列增量写回，明细被清理后依然保留
+CREATE TABLE IF NOT EXISTS daily (
+    day       TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    proto     TEXT NOT NULL,
+    bytes     INTEGER NOT NULL DEFAULT 0,
+    pkts      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, direction, proto)
+);
+CREATE INDEX IF NOT EXISTS idx_daily_day ON daily(day);
+
+-- 按天的连接数与被拒次数：连接数在首次写入连接时累加
+CREATE TABLE IF NOT EXISTS daily_stats (
+    day      TEXT PRIMARY KEY,
+    conns    INTEGER NOT NULL DEFAULT 0,
+    blocked  INTEGER NOT NULL DEFAULT 0,
+    updated  REAL
+);
 
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 
@@ -80,6 +101,19 @@ FLOW_COLUMNS = ("key", "proto", "client_ip", "client_port", "server_ip", "server
                 "bytes_out", "pkts_in", "pkts_out", "first_seen", "last_seen")
 
 
+def day_of(ts: float) -> str:
+    """时间戳 → 本地时区的 YYYY-MM-DD，汇总表与查询统一用这个口径。"""
+    return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d")
+
+
+def today() -> str:
+    return date.today().strftime("%Y-%m-%d")
+
+
+def month_of(day: str) -> str:
+    return day[:7]
+
+
 class Store:
     def __init__(self, path: str = cfg.DB_PATH):
         self.path = path
@@ -98,10 +132,22 @@ class Store:
             self.conn.commit()
 
     def _migrate(self) -> None:
-        """给旧版本数据库补 scope 列，避免升级后报错。"""
+        """给旧版本数据库补列，升级后不会因为缺列报错。"""
         cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(flows)")}
         if "scope" not in cols:
             self.conn.execute("ALTER TABLE flows ADD COLUMN scope TEXT NOT NULL DEFAULT 'wan'")
+
+        bcols = {row["name"] for row in self.conn.execute("PRAGMA table_info(blocked)")}
+        if "direction" not in bcols:
+            self.conn.execute(
+                "ALTER TABLE blocked ADD COLUMN direction TEXT NOT NULL DEFAULT 'inbound'")
+        if "dst_ip" not in bcols:
+            self.conn.execute("ALTER TABLE blocked ADD COLUMN dst_ip TEXT")
+            # 旧记录只可能是入站拦截，对端即本机；留空由界面显示成“本机”
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_blocked_dst ON blocked(dst_ip, ts DESC)")
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_flows_scope ON flows(scope, last_seen DESC)")
 
     # ------------------------------------------------------------------ 写入
     def upsert_flows(self, rows: list[dict]) -> None:
@@ -119,8 +165,56 @@ class Store:
         """
         values = [tuple(r.get(c) for c in FLOW_COLUMNS) for r in rows]
         with self.lock:
+            known = self._existing_keys([r["key"] for r in rows])
             self.conn.executemany(sql, values)
+            fresh = [r for r in rows if r["key"] not in known]
+            if fresh:
+                self._bump_conns(fresh)
             self.conn.commit()
+
+    def _existing_keys(self, keys: list[str]) -> set[str]:
+        """找出已经落库的连接，剩下的就是首次出现的新连接。"""
+        out: set[str] = set()
+        with self.lock:
+            for i in range(0, len(keys), 400):
+                chunk = keys[i:i + 400]
+                marks = ",".join("?" * len(chunk))
+                rows = self.conn.execute(
+                    f"SELECT key FROM flows WHERE key IN ({marks})", chunk).fetchall()
+                out.update(r["key"] for r in rows)
+        return out
+
+    def _bump_conns(self, rows: list[dict]) -> None:
+        per_day: dict[str, int] = {}
+        for r in rows:
+            ts = r.get("first_seen") or time.time()
+            per_day[day_of(ts)] = per_day.get(day_of(ts), 0) + 1
+        self.conn.executemany(
+            """INSERT INTO daily_stats (day, conns, blocked, updated) VALUES (?,?,0,?)
+               ON CONFLICT(day) DO UPDATE SET conns = conns + excluded.conns,
+                                              updated = excluded.updated""",
+            [(d, n, time.time()) for d, n in per_day.items()],
+        )
+
+    def _add_daily(self, rows: list[tuple[int, str, str, int, int]]) -> None:
+        """分钟序列同时累加到当天的日汇总里；明细删除后汇总仍然存在。"""
+        agg: dict[tuple[str, str, str], list[int]] = {}
+        for bucket, direction, proto, nbytes, pkts in rows:
+            key = (day_of(bucket), direction, proto)
+            cell = agg.get(key)
+            if cell is None:
+                agg[key] = [int(nbytes or 0), int(pkts or 0)]
+            else:
+                cell[0] += int(nbytes or 0)
+                cell[1] += int(pkts or 0)
+        if not agg:
+            return
+        self.conn.executemany(
+            """INSERT INTO daily (day, direction, proto, bytes, pkts) VALUES (?,?,?,?,?)
+               ON CONFLICT(day, direction, proto) DO UPDATE SET
+                 bytes = bytes + excluded.bytes, pkts = pkts + excluded.pkts""",
+            [(d, dr, p, v[0], v[1]) for (d, dr, p), v in agg.items()],
+        )
 
     def add_series(self, rows: list[tuple[int, str, str, int, int]]) -> None:
         if not rows:
@@ -133,31 +227,62 @@ class Store:
                      bytes=bytes+excluded.bytes, pkts=pkts+excluded.pkts""",
                 rows,
             )
+            self._add_daily(rows)
+            self.conn.commit()
+
+    def seed_daily(self, rows: list[tuple[str, str, str, int, int]],
+                   stats: list[tuple[str, int, int]] | None = None) -> None:
+        """直接写日汇总（day 已是 YYYY-MM-DD），供演示数据与外部导入使用。"""
+        with self.lock:
+            if rows:
+                self.conn.executemany(
+                    """INSERT INTO daily (day, direction, proto, bytes, pkts) VALUES (?,?,?,?,?)
+                       ON CONFLICT(day, direction, proto) DO UPDATE SET
+                         bytes = bytes + excluded.bytes, pkts = pkts + excluded.pkts""",
+                    rows,
+                )
+            if stats:
+                self.conn.executemany(
+                    """INSERT INTO daily_stats (day, conns, blocked, updated) VALUES (?,?,?,?)
+                       ON CONFLICT(day) DO UPDATE SET conns = conns + excluded.conns,
+                         blocked = blocked + excluded.blocked, updated = excluded.updated""",
+                    [(d, c, b, time.time()) for d, c, b in stats],
+                )
             self.conn.commit()
 
     def add_blocked(self, ev: dict) -> None:
         ts = float(ev.get("ts") or time.time())
         key = (ev.get("src_ip"), int(ev.get("dst_port") or 0), ev.get("proto"))
+        direction = ev.get("direction") or "inbound"
         with self.lock:
             row = self.conn.execute(
                 """SELECT id FROM blocked
-                   WHERE src_ip=? AND dst_port=? AND proto=? AND ts>?
+                   WHERE src_ip=? AND dst_port=? AND proto=? AND direction=? AND ts>?
                    ORDER BY ts DESC LIMIT 1""",
-                (key[0], key[1], key[2], ts - 60),
+                (key[0], key[1], key[2], direction, ts - 60),
             ).fetchone()
             if row:
                 self.conn.execute(
-                    "UPDATE blocked SET ts=?, hits=hits+1, reason=? WHERE id=?",
-                    (ts, ev.get("reason"), row["id"]),
+                    "UPDATE blocked SET ts=?, hits=hits+1, reason=?, dst_ip=COALESCE(?, dst_ip)"
+                    " WHERE id=?",
+                    (ts, ev.get("reason"), ev.get("dst_ip"), row["id"]),
                 )
             else:
                 self.conn.execute(
                     """INSERT INTO blocked
-                       (first_ts, ts, proto, src_ip, src_port, dst_port, service, reason, iface, hits)
-                       VALUES (?,?,?,?,?,?,?,?,?,1)""",
+                       (first_ts, ts, proto, src_ip, src_port, dst_ip, dst_port,
+                        direction, service, reason, iface, hits)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,1)""",
                     (ts, ts, ev.get("proto"), key[0], int(ev.get("src_port") or 0),
-                     key[1], ev.get("service"), ev.get("reason"), ev.get("iface")),
+                     ev.get("dst_ip"), key[1], direction,
+                     ev.get("service"), ev.get("reason"), ev.get("iface")),
                 )
+            self.conn.execute(
+                """INSERT INTO daily_stats (day, conns, blocked, updated) VALUES (?,0,1,?)
+                   ON CONFLICT(day) DO UPDATE SET blocked = blocked + 1,
+                                                  updated = excluded.updated""",
+                (day_of(ts), time.time()),
+            )
             self.conn.commit()
 
     # ------------------------------------------------------------------ 查询
@@ -262,8 +387,8 @@ class Store:
         args: list = [since]
         if query:
             like = f"%{query.strip()}%"
-            where.append("(src_ip LIKE ? OR service LIKE ?)")
-            args.extend([like, like])
+            where.append("(src_ip LIKE ? OR dst_ip LIKE ? OR service LIKE ?)")
+            args.extend([like, like, like])
         args.append(max(1, min(int(limit), 500)))
         sql = f"""SELECT * FROM blocked WHERE {' AND '.join(where)}
                   ORDER BY ts DESC LIMIT ?"""
@@ -348,9 +473,11 @@ class Store:
     def top_blocked(self, since: float, limit: int = 8) -> list[dict]:
         with self.lock:
             rows = self.conn.execute(
-                """SELECT src_ip AS ip, SUM(hits) AS hits, COUNT(DISTINCT dst_port) AS ports,
+                """SELECT CASE WHEN direction='outbound' THEN COALESCE(dst_ip,'')
+                               ELSE src_ip END AS ip,
+                          SUM(hits) AS hits, COUNT(DISTINCT dst_port) AS ports,
                           MAX(ts) AS last_ts
-                   FROM blocked WHERE ts >= ? GROUP BY src_ip
+                   FROM blocked WHERE ts >= ? GROUP BY ip
                    ORDER BY hits DESC LIMIT ?""", (since, limit)
             ).fetchall()
         total = sum((r["hits"] or 0) for r in rows) or 1
@@ -360,6 +487,78 @@ class Store:
             d["share"] = round((d["hits"] or 0) / total * 100, 1)
             out.append(d)
         return out
+
+    # -------------------------------------------------------------- 日 / 月汇总
+    def _normalize_range(self, period: str, start: str, end: str) -> tuple[str, str]:
+        """把「按天 / 按月」的起止统一换成 day 的闭区间。"""
+        if period == "month":
+            first = (date.today() - timedelta(days=cfg.SUMMARY_DAYS)).strftime("%Y-%m")
+            s = (start or first)[:7] + "-01"
+            m = (end or today())[:7]
+            y, mo = int(m[:4]), int(m[5:7])
+            nxt = date(y + (mo // 12), mo % 12 + 1, 1)
+            e = (nxt - timedelta(days=1)).strftime("%Y-%m-%d")
+            return s, e
+        s = (start or (date.today() - timedelta(days=cfg.SUMMARY_DAYS)).isoformat())[:10]
+        e = (end or today())[:10]
+        return s, e
+
+    def summary(self, period: str = "day", start: str = "", end: str = "",
+                limit: int = 400) -> list[dict]:
+        """按天聚合的归档；按月时把天再折叠一次，口径完全一致。"""
+        period = "month" if period == "month" else "day"
+        s_day, e_day = self._normalize_range(period, start, end)
+        with self.lock:
+            rows = self.conn.execute(
+                """SELECT day, direction, proto, bytes, pkts FROM daily
+                   WHERE day >= ? AND day <= ? ORDER BY day""",
+                (s_day, e_day),
+            ).fetchall()
+            stats = self.conn.execute(
+                """SELECT day, conns, blocked FROM daily_stats
+                   WHERE day >= ? AND day <= ?""",
+                (s_day, e_day),
+            ).fetchall()
+
+        buckets: dict[str, dict] = {}
+
+        def bucket(key: str) -> dict:
+            item = buckets.get(key)
+            if item is None:
+                item = {"key": key, "inbound": 0, "outbound": 0, "lan_in": 0, "lan_out": 0,
+                        "pkts_in": 0, "pkts_out": 0, "tcp": 0, "udp": 0, "icmp": 0,
+                        "other": 0, "conns": 0, "blocked": 0}
+                buckets[key] = item
+            return item
+
+        for row in rows:
+            key = row["day"] if period == "day" else row["day"][:7]
+            item = bucket(key)
+            direction = row["direction"]
+            nbytes = row["bytes"] or 0
+            if direction in ("inbound", "outbound"):
+                item[direction] += nbytes
+                item["pkts_in" if direction == "inbound" else "pkts_out"] += row["pkts"] or 0
+                proto = row["proto"] if row["proto"] in ("tcp", "udp", "icmp") else "other"
+                item[proto] += nbytes
+            elif direction in ("lan_in", "lan_out"):
+                item[direction] += nbytes
+
+        for row in stats:
+            key = row["day"] if period == "day" else row["day"][:7]
+            item = bucket(key)
+            item["conns"] += row["conns"] or 0
+            item["blocked"] += row["blocked"] or 0
+
+        out = sorted(buckets.values(), key=lambda x: x["key"], reverse=True)
+        for item in out:
+            item["total"] = item["inbound"] + item["outbound"]
+        return out[:max(1, min(int(limit), 400))]
+
+    def summary_totals(self, rows: list[dict]) -> dict:
+        keys = ("inbound", "outbound", "lan_in", "lan_out", "pkts_in", "pkts_out",
+                "tcp", "udp", "icmp", "other", "conns", "blocked", "total")
+        return {k: sum((r.get(k) or 0) for r in rows) for k in keys}
 
     # -------------------------------------------------------------- 归属地缓存
     def get_geo(self, ips) -> dict[str, dict]:
@@ -403,16 +602,66 @@ class Store:
             self.conn.commit()
 
     # ------------------------------------------------------------------ 维护
-    def prune(self, now: float | None = None) -> None:
-        now = now or time.time()
+    def backfill_daily(self) -> int:
+        """从分钟序列回填日汇总：升级到 1.4 后首次启动、或 daily 表为空时执行。"""
         with self.lock:
-            self.conn.execute("DELETE FROM flows WHERE last_seen < ?",
-                              (now - cfg.RETENTION_DAYS * 86400,))
-            self.conn.execute("DELETE FROM blocked WHERE ts < ?",
-                              (now - cfg.BLOCK_RETENTION_DAYS * 86400,))
-            self.conn.execute("DELETE FROM series WHERE bucket < ?",
-                              (int(now - cfg.SERIES_RETENTION_DAYS * 86400),))
+            if self.conn.execute("SELECT 1 FROM daily LIMIT 1").fetchone():
+                return 0
+            rows = self.conn.execute(
+                "SELECT bucket, direction, proto, bytes, pkts FROM series").fetchall()
+            if not rows:
+                return 0
+            self._add_daily([(r["bucket"], r["direction"], r["proto"],
+                              r["bytes"], r["pkts"]) for r in rows])
+            for row in self.conn.execute(
+                    """SELECT date(first_seen,'unixepoch','localtime') AS d, COUNT(*) AS c
+                       FROM flows GROUP BY d""").fetchall():
+                if not row["d"]:
+                    continue
+                self.conn.execute(
+                    """INSERT INTO daily_stats (day, conns, blocked, updated) VALUES (?,?,0,?)
+                       ON CONFLICT(day) DO UPDATE SET conns = conns + excluded.conns""",
+                    (row["d"], row["c"], time.time()))
+            for row in self.conn.execute(
+                    """SELECT date(ts,'unixepoch','localtime') AS d, SUM(hits) AS n
+                       FROM blocked GROUP BY d""").fetchall():
+                if not row["d"]:
+                    continue
+                self.conn.execute(
+                    """INSERT INTO daily_stats (day, conns, blocked, updated) VALUES (?,0,?,?)
+                       ON CONFLICT(day) DO UPDATE SET blocked = blocked + excluded.blocked""",
+                    (row["d"], row["n"] or 0, time.time()))
             self.conn.commit()
+            return len(rows)
+
+    def prune(self, now: float | None = None) -> None:
+        """滚动清理：明细 48 小时、汇总 90 天，到点即删，磁盘占用保持恒定。"""
+        now = now or time.time()
+        detail_cut = now - cfg.DETAIL_HOURS * 3600
+        cutoff_day = (date.today() - timedelta(days=cfg.SUMMARY_DAYS)).isoformat()
+        with self.lock:
+            self.conn.execute("DELETE FROM flows WHERE last_seen < ?", (detail_cut,))
+            self.conn.execute("DELETE FROM blocked WHERE ts < ?", (detail_cut,))
+            self.conn.execute("DELETE FROM series WHERE bucket < ?", (int(detail_cut),))
+            self.conn.execute("DELETE FROM daily WHERE day < ?", (cutoff_day,))
+            self.conn.execute("DELETE FROM daily_stats WHERE day < ?", (cutoff_day,))
+            self.conn.commit()
+            try:
+                # 删除后把 WAL 收回主库，避免 wal 文件长期占着空间不释放
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+
+    def size(self) -> int:
+        try:
+            return os.path.getsize(self.path)
+        except OSError:
+            return 0
+
+    def oldest_day(self) -> str:
+        with self.lock:
+            row = self.conn.execute("SELECT MIN(day) AS d FROM daily").fetchone()
+        return (row["d"] if row and row["d"] else "") or ""
 
     def close(self) -> None:
         with self.lock:

@@ -8,9 +8,11 @@
 2. **NAS 的数据去了哪里**——出站目的地的归属地、内网设备之间的传输量；
 3. **谁被拦在门外**——被防火墙丢弃、被服务拒绝、只发不收的访问尝试，同样带归属地。
 
+流量按**天 / 月归档并保留 90 天**，连接与端口的明细**保留 48 小时**，过期自动覆盖，磁盘占用不会无限增长。
+
 ![界面预览](docs/preview.png)
 
-<sub>截图使用 `SEED_DEMO=1` 的演示数据。更多：<a href="docs/chart.png">趋势图</a> · <a href="docs/blocked.png">拦截明细</a> · <a href="docs/mobile.png">手机端</a></sub>
+<sub>截图使用 `SEED_DEMO=1` 的演示数据。更多：<a href="docs/summary.png">流量汇总</a> · <a href="docs/chart.png">趋势图</a> · <a href="docs/blocked.png">拦截明细</a> · <a href="docs/mobile.png">手机端</a></sub>
 
 > **只想在 NAS 上跑起来？** 不用克隆仓库、不用改 `.env`：复制 [`docker-compose.ugreen.yml`](docker-compose.ugreen.yml) 全文，**只改 `volumes` 里冒号左边的路径**，粘进 NAS 的 Docker 界面即可。完整文本见下方 [方式 A-2](#方式-a-2nas-专用-compose整段复制即可)。
 
@@ -159,8 +161,10 @@ services:
       DB_PATH: /data/traffic.db
       # 额外视为“内网”的网段（VPN、旁路镜像口），多个用逗号分隔；不需要就留空
       EXTRA_LOCAL_NETS: ""
-      # 连接明细保留天数
-      RETENTION_DAYS: "7"
+      # 明细（连接 IP、端口、被拒记录）保留 48 小时
+      DETAIL_HOURS: "48"
+      # 日/月汇总保留 90 天，更早的自动覆盖
+      SUMMARY_DAYS: "90"
       # 1 = 首次启动写入演示数据，仅用于预览界面；正式使用保持 0
       SEED_DEMO: "0"
       # 可选：宿主机 iptables 日志，用于精确识别被防火墙丢弃的访问
@@ -262,7 +266,7 @@ ghcr.io/<你的用户名>/nas-traffic-monitor:latest
 | --- | --- |
 | 触发 | 推送 `main`、打 `v*` 标签、或手动 `Run workflow` |
 | 架构 | `linux/amd64` + `linux/arm64`（群晖/威联通 ARM 机型可直接用） |
-| 标签 | `latest`（main 分支）、`v1.2.3`、`1.2`、`sha-xxxxxxx` |
+| 标签 | 推 `main` 时打 `latest` 与 `sha-xxxxxxx`；打 `v1.4.0` 这类 git tag 时才额外生成 `1.4.0`、`1.4` |
 | 认证 | 用内置 `GITHUB_TOKEN` 登录 GHCR，不需要配任何 Secret |
 | 缓存 | `type=gha`，二次构建通常 1 分钟内 |
 
@@ -304,7 +308,7 @@ echo <你的GitHub个人访问令牌> | docker login ghcr.io -u <你的用户名
 | 入站流量 | 选定区间内**流入 NAS** 的字节总数（对方上传、你从外部拉取都算） |
 | 出站流量 | 选定区间内**流出 NAS** 的字节总数（下载、串流、上传备份都算） |
 | 活跃连接 | 此刻仍在传输/握手中的会话数 |
-| 被拦截访问 | 近 24 小时被丢弃 + 被拒绝 + 无响应的次数（按来源 IP + 端口合并计数） |
+| 被拦截访问 | 近 24 小时被丢弃 + 被拒绝 + 无响应的次数（按 IP + 端口合并计数） |
 | 内网流量 | 同网段设备与 NAS 之间的流量合计，含 ↓ 入 / ↑ 出，已经包含在入站/出站里 |
 
 **右上角网络范围开关**：`全部网络` / `内网` / `公网`，切换后所有图表与列表同步过滤。
@@ -315,6 +319,15 @@ echo <你的GitHub个人访问令牌> | docker login ghcr.io -u <你的用户名
 
 **三张 TOP 榜**：谁在主动访问 NAS、NAS 把数据发给了谁、被拦截次数最多的来源 IP。每个公网 IP 下方一行小字就是归属地。
 
+**流量汇总**（页面中部）
+
+- 按天 / 按月切换，表格列出每一天（或每个月）的入站、出站、合计、内网、连接数、拦截次数；
+- 左上日期框可直接**定位到某一天**，输入后自动选中并滚动到该行；超出保留期会给出提示；
+- 点击任意一行，上方信息条会显示该时段的构成：入站 / 出站 / 合计 / 内网、TCP-UDP-ICMP 占比、连接与被拒次数；
+- 「导出汇总」按当前粒度导出 CSV。
+
+> 汇总只保留 **90 天**，明细（IP、端口、被拒记录）只保留 **48 小时**。所以 48 小时以外的日期只能看到总量，看不到具体 IP——这是有意的取舍：既够追溯，又不会把磁盘写满。
+
 **IP 归属地**：明细表、三张 TOP 榜里，每个公网 IP 下面都会显示 `省 市 · 运营商`（如 `广东 深圳 · 电信`、`美国 Redmond · Microsoft`）。内网 / 本机 / 链路本地地址不再重复标注。右侧「采集状态」卡片里的 **IP 归属地库** 会显示当前离线库版本与大小，鼠标悬停可看路径与数据日期。
 
 **明细表**
@@ -324,7 +337,7 @@ echo <你的GitHub个人访问令牌> | docker login ghcr.io -u <你的用户名
 | 全部连接 | 当前条件下所有会话，按最近活动排序 |
 | 入站访问 | 对方主动连 NAS 的会话（可从“公网”范围筛选出外网访问） |
 | 出站去向 | NAS 主动连出去的会话（同步、下载、备份、更新） |
-| 被拦截 | 最近 24 小时的外网拦截/拒绝记录，含尝试次数 |
+| 被拦截 | 最近 48 小时的拦截/拒绝记录（入站与出站），含对端 IP、端口与尝试次数 |
 
 表头两个流量列以 **NAS 为中心**：`↓ 流入` 是进入 NAS 的字节，`↑ 流出` 是离开 NAS 的字节，与连接方向无关，避免读反。
 
@@ -398,9 +411,8 @@ rm -f ./data/GeoLite2-City.mmdb
 | `BLOCK_TIMEOUT` | `8` | SYN 后多少秒无回应判定为被拦截 |
 | `NOREPLY_TIMEOUT` | `20` | UDP/ICMP 单向无回包多久标记无响应 |
 | `FLOW_IDLE_TCP` / `FLOW_IDLE_UDP` | `300` / `60` | 连接空闲多久后从内存移除（明细仍保留在库里） |
-| `RETENTION_DAYS` | `7` | 连接明细保留天数 |
-| `SERIES_RETENTION_DAYS` | `30` | 流量曲线保留天数 |
-| `BLOCK_RETENTION_DAYS` | `30` | 拦截记录保留天数 |
+| `DETAIL_HOURS` | `48` | 明细保留小时数：连接记录（IP + 端口）、被拒记录、分钟曲线 |
+| `SUMMARY_DAYS` | `90` | 日 / 月汇总保留天数，更早的自动覆盖 |
 | `IPTABLES_LOG` | `/var/log/iptables.log` | 可选的 iptables 日志文件 |
 | `GEO_ENABLED` | `1` | 是否显示 IP 归属地；`0` 关闭全部归属地查询 |
 | `GEO_AUTO_DOWNLOAD` | `1` | 离线库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB，仅一次） |
@@ -420,6 +432,7 @@ rm -f ./data/GeoLite2-City.mmdb
 
 - 常驻内存约 60–120 MB（取决于活跃会话数），CPU 在千兆满速时约 10–25%（ARM 机型更高）。
 - 单进程 Python 解析，**建议总流量不超过 500 Mbps**；万兆 NAS 建议只抓特定网段/端口，或改用 nftables 计数方案。
+- 磁盘占用有上限：明细按 48 小时滚、汇总按 90 天滚，长期运行大致稳定在几十 MB 量级（取决于连接数），不会逐年膨胀。
 - 界面「采集状态」里的**内核丢包**是真实指标。持续出现丢包说明抓不过来，可：
   - 调大 `SO_RCVBUF_MB`（默认 16）；
   - 用 `EXTRA_LOCAL_NETS` 缩小关注范围；
@@ -532,7 +545,8 @@ volumes:
 | GET | `/api/dashboard?range=15m&tab=all&scope=all&proto=all&q=` | 看板一次取全量数据 |
 | GET | `/api/flows?range=1h&direction=inbound&scope=wan` | 连接明细 |
 | GET | `/api/blocked?range=24h` | 拦截记录 |
-| GET | `/api/export.csv?range=24h&tab=all&scope=all` | 导出 CSV |
+| GET | `/api/summary?period=day&start=2026-11-01&end=2026-12-06` | 日 / 月汇总（`period=day\|month`） |
+| GET | `/api/export.csv?range=24h&tab=all&scope=all` | 导出 CSV（`tab=summary` 导出汇总） |
 | GET | `/api/health` | 健康检查（抓包异常时返回 503） |
 | GET | `/api/meta` | 节点、网卡、本机地址 |
 
@@ -546,7 +560,7 @@ volumes:
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 
-# 不抓包，仅跑逻辑自检（35 项）
+# 不抓包，仅跑逻辑自检（65 项）
 python3 scripts/selftest.py
 
 # 本地起服务（需要 root 才能抓包）

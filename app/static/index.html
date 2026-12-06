@@ -62,7 +62,7 @@
       <div class="kpi-top"><span class="chip-dot bad"></span>被拦截访问<span class="kpi-range">近 24 小时</span></div>
       <div class="kpi-value" id="kpiBlocked">—</div>
       <div class="kpi-meta">当前区间 <b id="kpiBlockedWin">—</b> 次 · 含拒绝/无响应</div>
-      <div class="kpi-foot"><span>外网主动访问被丢弃</span></div>
+      <div class="kpi-foot"><span>入站被丢弃 + 出站被拒，明细保留 48 小时</span></div>
     </div>
     <div class="card kpi">
       <div class="kpi-top"><span class="chip-dot internal"></span>内网流量<span class="kpi-range">同网段</span></div>
@@ -115,6 +115,7 @@
           <li><span>内核丢包</span><b id="capDrops">—</b></li>
           <li><span>内存跟踪会话</span><b id="capTracked">—</b></li>
           <li><span>IP 归属地库</span><b id="capGeo">—</b></li>
+          <li><span>数据文件</span><b id="capDb">—</b></li>
           <li><span>运行时长</span><b id="capUptime">—</b></li>
         </ul>
       </div>
@@ -133,6 +134,45 @@
     <div class="card">
       <div class="card-head"><h2>拦截来源 TOP</h2><p class="muted">最近 24 小时尝试最多的 IP</p></div>
       <div class="bars" id="topBlocked"><div class="empty small">暂无拦截记录</div></div>
+    </div>
+  </section>
+
+  <section class="card summary-card">
+    <div class="card-head">
+      <div>
+        <h2>流量汇总</h2>
+        <p class="muted">按天 / 按月归档，滚动保留 <b id="sumDays">90</b> 天；明细（IP 与端口）保留 <b id="detailHours">48</b> 小时</p>
+      </div>
+      <div class="sum-actions">
+        <div class="seg small" id="periodSeg">
+          <button data-period="day" class="on">按天</button>
+          <button data-period="month">按月</button>
+        </div>
+        <div class="date-pick" id="datePick">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.7"/><path d="M3.5 10h17M8 3v4M16 3v4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+          <input id="sumDate" type="date" aria-label="按日期定位">
+        </div>
+        <button class="btn ghost" id="sumExport">导出汇总</button>
+      </div>
+    </div>
+    <div class="sum-strip" id="sumStrip"><div class="empty small">暂无汇总数据</div></div>
+    <div class="sum-wrap">
+      <table class="sum-table">
+        <thead><tr>
+          <th>日期</th>
+          <th class="num">入站</th>
+          <th class="num">出站</th>
+          <th class="num">合计</th>
+          <th class="num">内网</th>
+          <th class="num">连接</th>
+          <th class="num">拦截</th>
+        </tr></thead>
+        <tbody id="sumBody"></tbody>
+      </table>
+    </div>
+    <div class="sum-foot">
+      <span id="sumInfo">—</span>
+      <span class="muted">点击任意一行查看该时段明细 · 超过 48 小时的日期只剩汇总总量</span>
     </div>
   </section>
 
@@ -171,7 +211,7 @@
     </div>
     <div class="table-foot">
       <span id="tableInfo">—</span>
-      <span class="muted">流量为连接生命周期累计值，卡片为所选区间流量 · 点击 IP 可筛选 · 归属地来自 ip2region + ZX IPv6 离线库</span>
+      <span class="muted">流量为连接生命周期累计值，卡片为所选区间流量 · 点击 IP 可筛选 · 连接与端口明细保留 <b id="footDetail">48</b> 小时</span>
     </div>
   </section>
 

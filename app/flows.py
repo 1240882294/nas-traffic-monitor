@@ -210,7 +210,8 @@ class FlowTable:
             elif rst:
                 if flow.status == "pending" and not flow.synack_seen:
                     flow.status = "refused"
-                    if flow.direction == "inbound" and flow.scope == "wan":
+                    # 入站被本机/防火墙拒绝、出站被对端拒绝，都留一条可追溯的端口记录
+                    if flow.scope == "wan":
                         self._emit_blocked(flow, "拒绝连接(RST)", ts)
                 else:
                     flow.status = "reset"
@@ -290,7 +291,9 @@ class FlowTable:
                 "proto": flow.proto,
                 "src_ip": flow.client_ip,
                 "src_port": flow.client_port,
+                "dst_ip": flow.server_ip,
                 "dst_port": flow.server_port,
+                "direction": flow.direction,
                 "reason": reason,
                 "service": flow.service or service_of(flow.server_port),
                 "iface": flow.iface,

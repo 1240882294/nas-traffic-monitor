@@ -37,8 +37,10 @@ services:
       DB_PATH: /data/traffic.db
       # 额外视为“内网”的网段（VPN、旁路镜像口），多个用逗号分隔；不需要就留空
       EXTRA_LOCAL_NETS: ""
-      # 连接明细保留天数
-      RETENTION_DAYS: "7"
+      # 明细保留 48 小时：连接 IP、端口、被拒记录可回溯两天
+      DETAIL_HOURS: "48"
+      # 汇总保留 90 天（约三个月），更早的自动覆盖
+      SUMMARY_DAYS: "90"
       # 1 = 首次启动写入演示数据，仅用于预览界面；正式使用保持 0
       SEED_DEMO: "0"
       # 可选：宿主机 iptables 日志，用于精确识别被防火墙丢弃的访问

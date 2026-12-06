@@ -7,7 +7,7 @@ import logging
 import os
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -39,7 +39,7 @@ async def lifespan(app: FastAPI):
         service.stop()
 
 
-app = FastAPI(title="NAS 流量哨兵", version="1.3.0", lifespan=lifespan,
+app = FastAPI(title="NAS 流量哨兵", version="1.4.0", lifespan=lifespan,
               docs_url="/api/docs", openapi_url="/api/openapi.json")
 
 
@@ -113,6 +113,15 @@ def meta(request: Request):
         "proto_labels": PROTO_LABEL,
         "status_labels": STATUS_LABEL,
         "geo": s.geo.status(),
+        "retention": {
+            "detail_hours": cfg.DETAIL_HOURS,
+            "summary_days": cfg.SUMMARY_DAYS,
+        },
+        "storage": {
+            "path": s.store.path,
+            "size": s.store.size(),
+            "oldest": s.store.oldest_day(),
+        },
     }
 
 
@@ -124,6 +133,7 @@ def _with_geo(service: Service, flows=None, blocked=None, tops=()) -> dict[str, 
         ips.add(f.get("server_ip"))
     for b in blocked or ():
         ips.add(b.get("src_ip"))
+        ips.add(b.get("dst_ip"))
     for group in tops:
         for item in group or ():
             ips.add(item.get("ip"))
@@ -132,7 +142,10 @@ def _with_geo(service: Service, flows=None, blocked=None, tops=()) -> dict[str, 
         f["client_geo"] = geo.get(f.get("client_ip") or "") or {}
         f["server_geo"] = geo.get(f.get("server_ip") or "") or {}
     for b in blocked or ():
-        b["geo"] = geo.get(b.get("src_ip") or "") or {}
+        # 出站被拒时，值得追溯的是对端而不是本机
+        peer = b.get("dst_ip") if b.get("direction") == "outbound" else b.get("src_ip")
+        b["peer_ip"] = peer or b.get("src_ip") or ""
+        b["geo"] = geo.get(peer or "") or {}
     for group in tops:
         for item in group or ():
             item["geo"] = geo.get(item.get("ip") or "") or {}
@@ -258,25 +271,62 @@ def api_blocked(request: Request, rng: str = Query("24h", alias="range"),
     return {"blocked": blocked}
 
 
+@app.get("/api/summary")
+def api_summary(request: Request, period: str = "day", start: str = "",
+                end: str = "", limit: int = 400):
+    """日 / 月汇总。明细只留 48 小时，更早的日期只有这里的总量。"""
+    s = svc(request)
+    s.flush_now()
+    period = "month" if period == "month" else "day"
+    rows = s.store.summary(period, start, end, limit)
+    detail_from = (datetime.now() - timedelta(hours=cfg.DETAIL_HOURS)).strftime("%Y-%m-%d")
+    if period == "day":
+        for row in rows:
+            row["detail"] = row["key"] >= detail_from
+    return {
+        "period": period,
+        "rows": rows,
+        "totals": s.store.summary_totals(rows),
+        "retention": {"detail_hours": cfg.DETAIL_HOURS, "summary_days": cfg.SUMMARY_DAYS},
+        "detail_from": detail_from,
+        "oldest": s.store.oldest_day(),
+        "today": datetime.now().strftime("%Y-%m-%d"),
+        "now": time.time(),
+    }
+
+
 @app.get("/api/export.csv")
 def export_csv(request: Request, rng: str = Query("24h", alias="range"),
-               direction: str = "all", tab: str = "all", scope: str = "all"):
+               direction: str = "all", tab: str = "all", scope: str = "all",
+               period: str = "day"):
     s = svc(request)
     since = time.time() - RANGES.get(rng, 86400)
     buf = io.StringIO()
     buf.write("\ufeff")
     writer = csv.writer(buf)
-    if tab == "blocked":
-        writer.writerow(["最后尝试时间", "首次尝试时间", "次数", "来源IP", "来源归属地",
-                         "来源端口", "目标端口", "协议", "服务", "原因"])
+    if tab == "summary":
+        writer.writerow(["日期" if period != "month" else "月份", "入站字节", "出站字节",
+                         "合计字节", "内网入", "内网出", "TCP", "UDP", "ICMP",
+                         "连接数", "拦截次数"])
+        for row in s.store.summary(period, limit=400):
+            writer.writerow([row["key"], row["inbound"], row["outbound"], row["total"],
+                             row["lan_in"], row["lan_out"], row["tcp"], row["udp"],
+                             row["icmp"], row["conns"], row["blocked"]])
+    elif tab == "blocked":
+        writer.writerow(["最后尝试时间", "首次尝试时间", "次数", "方向", "对端IP", "对端归属地",
+                         "对端端口", "本端端口", "协议", "服务", "原因"])
         rows = s.store.query_blocked(since, limit=5000)
         _with_geo(s, blocked=rows)
         for ev in rows:
+            outbound = ev.get("direction") == "outbound"
             writer.writerow([
                 datetime.fromtimestamp(ev["ts"]).strftime("%Y-%m-%d %H:%M:%S"),
                 datetime.fromtimestamp(ev["first_ts"]).strftime("%Y-%m-%d %H:%M:%S"),
-                ev["hits"], ev["src_ip"], (ev.get("geo") or {}).get("label", ""),
-                ev["src_port"], ev["dst_port"],
+                ev["hits"], "出站" if outbound else "入站",
+                ev.get("peer_ip") or ev.get("src_ip"),
+                (ev.get("geo") or {}).get("label", ""),
+                ev["dst_port"] if outbound else ev["src_port"],
+                ev["src_port"] if outbound else ev["dst_port"],
                 ev["proto"], ev["service"] or "", ev["reason"] or "",
             ])
     else:
