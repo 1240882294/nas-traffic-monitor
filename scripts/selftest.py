@@ -187,7 +187,8 @@ def test_iptables_log():
 
 def test_geo():
     print("\n[8] IP 归属地")
-    from app.geoip import GeoResolver, db_candidates, format_region
+    from app.geoip import (GeoResolver, db_candidates, format_region,
+                           format_zxipv6, zx_candidates)
 
     cn = format_region("114.114.114.114", "中国|江苏省|南京市|南京新锋信息|CN")
     check("国内标签去掉行政后缀", cn["label"] == "江苏 南京 · 南京新锋信息", cn["label"])
@@ -198,6 +199,13 @@ def test_geo():
     check("没有城市时用州兜底", de["label"] == "德国 Berlin", de["label"])
     unknown = format_region("1.1.1.1", "0|0|0|0|0")
     check("空记录返回未知", unknown["kind"] == "unknown", str(unknown))
+
+    v6 = format_zxipv6("2400:3200::1", "中国\t浙江省\t杭州市", "阿里云计算有限公司")
+    check("IPv6 库解析省市与运营商", v6["label"] == "浙江 杭州 · 阿里云计算有限公司", v6["label"])
+    v6 = format_zxipv6("2a00:1450::1", "德国\tHessen州\tFrankfurt Am Main", "Google Inc 服务器网段")
+    check("IPv6 库解析境外城市", v6["label"].startswith("德国 Frankfurt"), v6["label"])
+    v6 = format_zxipv6("2606:4700::1", "全球", "Cloudflare Inc Anycast网段")
+    check("IPv6 Anycast 标注为全球", v6["label"].startswith("全球"), v6["label"])
 
     r = GeoResolver()
     for ip, want in (("192.168.1.10", "局域网"), ("127.0.0.1", "本机"),
@@ -215,14 +223,18 @@ def test_geo():
     item = r.lookup("223.5.5.5")
     check("离线库可查询公网 IP", item["kind"] == "public" and "阿里" in item["label"], str(item))
     check("离线库状态可读", r.status()["ready"] and r.status()["size"] > 0, str(r.status()))
-    if r._mmdb is not None:
-        item = r.lookup("45.155.205.233")
-        check("GeoLite2 负责境外地址", item["source"] in ("geolite2", "merged")
-              and "俄罗斯" in item["label"], f"{item['source']}/{item['label']}")
-        item = r.lookup("2a00:1450:4001:80f::200e")
-        check("GeoLite2 支持 IPv6", item["kind"] == "public" and item["label"], str(item))
+    zx = next((p for p in zx_candidates() if os.path.isfile(p)), "")
+    if zx:
+        item = r.lookup("2408:8000::1")
+        check("IPv6 库可查询联通段", item["source"] == "zxipv6" and "联通" in item["label"], str(item))
+        item = r.lookup("2001:db8::1")
+        check("IPv6 文档段判定为文档地址",
+              item["kind"] == "private" and item["label"] == "文档地址", str(item))
+        item = r.lookup("::ffff:223.5.5.5")
+        check("IPv4-mapped 地址按 IPv4 解析",
+              item["kind"] == "public" and "阿里" in item["label"], str(item))
     else:
-        print("  · 跳过 GeoLite2 测试（未找到 mmdb）")
+        print("  · 跳过 IPv6 库测试（未找到 zxipv6wry.db）")
 
 
 if __name__ == "__main__":

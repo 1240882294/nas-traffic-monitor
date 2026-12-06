@@ -46,15 +46,15 @@ services:
       # ---- IP 归属地 ----
       # 1 = 在界面上显示每个 IP 的省市与运营商
       GEO_ENABLED: "1"
-      # 1 = 离线库缺失时自动下载（ip2region 11 MB + GeoLite2 50 MB，只下一次）
+      # 1 = 离线库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB）
       GEO_AUTO_DOWNLOAD: "1"
-      # 1 = 启用 GeoLite2：国外城市更准，并支持 IPv6（约 50 MB）
-      GEO_GEOLITE2: "1"
-      # 1 = 离线库没收录的公网 IP 走在线补查；介意 IP 外发可设 0
+      # 1 = 启用 zxipv6wry：IPv6 归属地（国别 + 国内省市）
+      GEO_ZXIPV6: "1"
+      # 1 = 两个库都没收录的公网 IP 走在线补查；介意 IP 外发可设 0
       GEO_ONLINE: "1"
       # 指定库路径，一般不用填；留空自动查找 /data、/opt/geo
       GEO_DB_PATH: ""
-      GEO_GEOLITE2_PATH: ""
+      GEO_ZXIPV6_PATH: ""
 
     volumes:
       # ★★★ 这一行就是需要修改的地方：冒号左边换成你的目录，右边保持 /data ★★★

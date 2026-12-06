@@ -39,7 +39,7 @@ async def lifespan(app: FastAPI):
         service.stop()
 
 
-app = FastAPI(title="NAS 流量哨兵", version="1.2.0", lifespan=lifespan,
+app = FastAPI(title="NAS 流量哨兵", version="1.3.0", lifespan=lifespan,
               docs_url="/api/docs", openapi_url="/api/openapi.json")
 
 

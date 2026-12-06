@@ -481,7 +481,8 @@ function renderGeo(geo) {
   } else {
     el.textContent = '未加载';
   }
-  el.title = [geo.path, geo.error, geo.created ? `数据日期 ${geo.created}` : '']
+  const src = (geo.sources || []).map((x) => `${x.name} ${x.created || ''}`.trim()).join(' / ');
+  el.title = [src || geo.path, geo.error, geo.created ? `数据日期 ${geo.created}` : '']
     .filter(Boolean).join(' · ');
 }
 

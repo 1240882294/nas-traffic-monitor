@@ -28,7 +28,7 @@
 | 流量统计 | 按 IP 包总长度（L3 字节）累计；入站 = 进入 NAS，出站 = 离开 NAS，与连接方向无关 |
 | 协议识别 | TCP / UDP / ICMP（含 IPv6、VLAN 标签、分片首包处理） |
 | 服务识别 | 内置 100+ 常见端口（SMB、NFS、DSM 5001、Plex、SSH、RDP…） |
-| IP 归属地 | 内置 ip2region + GeoLite2 双离线库（共 61 MB）：国内解析到**省 / 市 / 运营商**，境外到城市，支持 IPv6；内网地址自动标注「局域网」，默认不发任何请求 |
+| IP 归属地 | 内置 ip2region（IPv4）+ zxipv6wry（IPv6）双离线库（共 13 MB）：IPv4 解析到**省 / 市 / 运营商**，IPv6 解析到**国别 / 省市 / 运营商**；内网地址自动标注「局域网」，默认不发任何请求 |
 | 连接状态 | `SYN-ACK` → 已建立；`RST` → 被拒绝；只有 `SYN` 且超时无任何回应 → **被拦截**；UDP 单向无回包 → 无响应 |
 | 持久化 | SQLite（WAL 模式），连接明细 + 分钟级流量序列 + 拦截记录 |
 
@@ -168,15 +168,15 @@ services:
       # ---- IP 归属地 ----
       # 1 = 在界面上显示每个 IP 的省市与运营商
       GEO_ENABLED: "1"
-      # 1 = 离线库缺失时自动下载（ip2region 11 MB + GeoLite2 50 MB，只下一次）
+      # 1 = 离线库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB）
       GEO_AUTO_DOWNLOAD: "1"
-      # 1 = 启用 GeoLite2：国外城市更准，并支持 IPv6（约 50 MB）
-      GEO_GEOLITE2: "1"
-      # 1 = 离线库没收录的公网 IP 走在线补查；介意 IP 外发可设 0
+      # 1 = 启用 zxipv6wry：IPv6 归属地（国别 + 国内省市）
+      GEO_ZXIPV6: "1"
+      # 1 = 两个库都没收录的公网 IP 走在线补查；介意 IP 外发可设 0
       GEO_ONLINE: "1"
       # 指定库路径，一般不用填；留空自动查找 /data、/opt/geo
       GEO_DB_PATH: ""
-      GEO_GEOLITE2_PATH: ""
+      GEO_ZXIPV6_PATH: ""
 
     volumes:
       # ★★★ 这一行就是需要修改的地方：冒号左边换成你的目录，右边保持 /data ★★★
@@ -334,36 +334,46 @@ echo <你的GitHub个人访问令牌> | docker login ghcr.io -u <你的用户名
 
 ### 归属地是怎么来的
 
-两个离线库配合，各负责擅长的部分——和 Lucky 的「IP 地址库」模块用的是同一批数据源：
+只保留两个离线库，和 Lucky「IP 地址库」里启用的那两个完全对应（`ip2region` IPv4 + `zxipv6wry` IPv6），按协议版本分工：
 
 | 库 | 体积 | 负责 | 说明 |
 | --- | --- | --- | --- |
-| **ip2region v4** | 11 MB | 国内 IPv4 | 省市 + 运营商中文名最完整，微秒级 |
-| **GeoLite2-City** | 50 MB | 境外 + IPv6 | MaxMind 官方数据，按实际路由定位，比注册地准 |
+| **ip2region_v4** | 11 MB | IPv4 | 国内省市 + 运营商中文名最完整，微秒级 |
+| **zxipv6wry** | 2.6 MB | IPv6 | ZX 公网 IPv6 库，国别 + 国内省市 + 运营商 |
 
 查询顺序：
 
 | 场景 | 行为 |
 | --- | --- |
-| 内网 / 回环 / 链路本地 / 100.64 / 文档测试段 | 本地判定，显示「局域网」「文档地址」等，**不查询、不出网** |
-| 国内 IPv4 | 用 ip2region 的中文省市 + 运营商 |
-| 境外 IPv4 | 用 GeoLite2；它只给到国家时，用 ip2region 的城市补全（国家一致才合并） |
-| IPv6 | 用 GeoLite2（带中文城市名） |
+| 内网 / 回环 / 链路本地 / 100.64 / 文档测试段 | 本地判定，显示「局域网」「本机」「文档地址」等，**不查询、不出网** |
+| IPv4 公网 | ip2region：省 / 市 / 运营商，如 `浙江 杭州 · 阿里` |
+| IPv6 公网 | zxipv6wry：国别 / 省市 / 运营商，如 `中国 · 中国联通169骨干网`、`德国 Frankfurt Am Main · Google Inc 服务器网段` |
+| IPv4-mapped IPv6（`::ffff:1.2.3.4`） | 自动按 IPv4 查询，不会误判成保留地址 |
 | 两个库都没收录 | `GEO_ONLINE=1` 时先批量调 ip-api.com（一次 100 个），不通再逐个走 HTTPS 的 ipwho.is |
 | 已查过的 IP | 写入 SQLite `geo` 表 + 内存缓存，重启不重查 |
 
-**为什么用两个库**：实测同一批 IP，ip2region 把 `45.155.205.233` 标成荷兰，GeoLite2 标成俄罗斯圣彼得堡；`8.8.8.8` 在 ip2region 里是「美国 Louisiana Monroe」（Level 3 的注册地），GeoLite2 只给「美国」。单库都会失真，按国内/境外分工后正好互补。另外 `203.0.113.0/24` 这类文档测试段以前会被解析成某个真实城市，现在直接标为「文档地址」。
+说明两点：
 
-**怎么更新地址库**（数据每月变，建议隔几个月更一次）：
+- **境外地址的精度取决于库本身**。ip2region 的境外数据来自 IP 注册地，个别地址会与真实机房所在地不一致（例如 `45.155.205.233` 显示荷兰，实际在俄罗斯）；这是纯离线库的固有局限，需要更细的境外定位只能换商业库或开启在线补查。
+- `zxipv6wry.db` 的公开镜像更新较慢（当前为 2021 版），但 IPv6 前缀分配变化不大，日常够用。如果你 Lucky 里的那份更新，直接复制到挂载的 `data` 目录覆盖即可，容器优先加载 `/data` 下的文件。
+
+**怎么更新地址库**（建议隔几个月更一次）：
 
 ```bash
 docker exec -it nas-traffic-monitor python scripts/fetch_geoip.py --dir /data --all --force
 docker restart nas-traffic-monitor
 ```
 
-也可以在有网的电脑上跑 `python3 scripts/fetch_geoip.py --dir ./data --all`，把 `ip2region_v4.xdb` 与 `GeoLite2-City.mmdb` 直接丢进挂载的 `data` 目录再重启——容器优先加载 `/data` 下的库，镜像里的旧库不会覆盖它。
+- `--all` 同时更新两个库；`--lib ip2region` 只更新 IPv4 库，`--lib zxipv6` 只更新 IPv6 库；
+- 下载慢时，先在有网的电脑上跑 `python3 scripts/fetch_geoip.py --dir ./data --all`，把 `ip2region_v4.xdb` 与 `zxipv6wry.db` 丢进挂载的 `data` 目录再重启——容器优先加载 `/data`，镜像里的旧库不会覆盖它。
 
-**国内下载慢**：给 `GEO_IP2REGION_URL` / `GEO_GEOLITE2_URL` 指定可达的镜像地址即可，格式就是直链。
+**清理旧版残留**：v1.2 曾在 `data` 目录下载过 `GeoLite2-City.mmdb`（约 50 MB），新版已不再使用，可以直接删除：
+
+```bash
+rm -f ./data/GeoLite2-City.mmdb
+```
+
+**国内下载慢**：给 `GEO_IP2REGION_URL` / `GEO_ZXIPV6_URL` 指定可达的镜像地址即可，格式就是直链。
 
 ## 四、环境变量
 
@@ -393,10 +403,10 @@ docker restart nas-traffic-monitor
 | `BLOCK_RETENTION_DAYS` | `30` | 拦截记录保留天数 |
 | `IPTABLES_LOG` | `/var/log/iptables.log` | 可选的 iptables 日志文件 |
 | `GEO_ENABLED` | `1` | 是否显示 IP 归属地；`0` 关闭全部归属地查询 |
-| `GEO_AUTO_DOWNLOAD` | `1` | 离线库缺失时自动下载（ip2region 11 MB + GeoLite2 50 MB，仅一次） |
-| `GEO_GEOLITE2` | `1` | 是否启用 GeoLite2（境外城市 + IPv6）；`0` 关闭可省 50 MB |
-| `GEO_GEOLITE2_PATH` | 空 | 手动指定 mmdb 文件或目录；留空自动查找 `/data`、`/opt/geo` |
-| `GEO_GEOLITE2_URL` | 空 | 自定义 GeoLite2 下载直链（默认用内置镜像） |
+| `GEO_AUTO_DOWNLOAD` | `1` | 离线库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB，仅一次） |
+| `GEO_ZXIPV6` | `1` | 是否启用 zxipv6wry（IPv6 归属地）；`0` 关闭后 IPv6 只走在线补查 |
+| `GEO_ZXIPV6_PATH` | 空 | 手动指定 zxipv6wry.db 文件或目录；留空自动查找 `/data`、`/opt/geo` |
+| `GEO_ZXIPV6_URL` | 空 | 自定义 zxipv6wry 下载直链（默认用内置镜像） |
 | `GEO_IP2REGION_URL` | 空 | 自定义 ip2region 下载直链（默认用内置镜像） |
 | `GEO_ONLINE` | `1` | 离线库未收录的公网 IP（含 IPv6）是否在线补查（ip-api / ipwho.is）；`0` = 完全离线 |
 | `GEO_ONLINE_TIMEOUT` | `3` | 在线补查超时（秒） |
@@ -460,7 +470,7 @@ volumes:
 ## 七、隐私与安全
 
 - 所有数据只存在本机 `./data/traffic.db`，不上传、无遥测。
-- 归属地默认走**本地离线库**，不产生任何外部请求。只有当某个公网 IP 两个库都没收录、且 `GEO_ONLINE=1`（默认开启）时，才会把这一个 IP 发到 `ip-api.com` / `ipwho.is` 换取省市信息；介意可设 `GEO_ONLINE=0`，此时极少数未收录的 IP 会显示为空（IPv6 由 GeoLite2 离线解析，不受影响）。
+- 归属地默认走**本地离线库**，不产生任何外部请求。只有当某个公网 IP 两个库都没收录、且 `GEO_ONLINE=1`（默认开启）时，才会把这一个 IP 发到 `ip-api.com` / `ipwho.is` 换取省市信息；介意可设 `GEO_ONLINE=0`，此时极少数未收录的 IP 会显示为空（IPv6 由 zxipv6wry 离线解析，不受影响）。
 - 只记录五元组和字节数，**不抓取任何包内容**（不解析 HTTP 正文、账号密码等）。
 - 看板默认无登录认证，**不要直接暴露到公网**。只在局域网访问，或放在反向代理 + Basic Auth 后面。
 
@@ -491,7 +501,7 @@ volumes:
 
 **归属地显示空白或「未知」？**
 1. 该 IP 是内网地址（已有「内网」标签，不再重复显示归属地）；
-2. 是 IPv6 而 `GEO_GEOLITE2=0`——设回 `1` 并下载 mmdb 即可离线解析 IPv6；
+2. 是 IPv6 而 `GEO_ZXIPV6=0`——设回 `1` 并下载 zxipv6wry.db 即可离线解析 IPv6；
 3. 离线库没下载成功：看「采集状态 → IP 归属地库」，或在有网的机器上 `python3 scripts/fetch_geoip.py --dir ./data --all` 后重启容器。
 
 **归属地会不会拖慢看板？**

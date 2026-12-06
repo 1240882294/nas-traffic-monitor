@@ -1,17 +1,16 @@
 """IP 归属地解析。
 
-数据源（与 Lucky 支持的离线库同源，均为 GitHub 上的高热度项目）：
-1. ip2region xdb —— 国内省市中文名最完整，IPv4 微秒级；
-2. GeoLite2-City mmdb —— MaxMind 官方库，国外城市与 IPv6 明显更准；
-3. 两者都未收录时，可选在线补查（默认开启，可关）。
+数据源（与 Lucky「IP 地址库」模块中的同名库一致）：
+1. ip2region_v4.xdb —— IPv4，国内省市中文名与运营商最完整；
+2. zxipv6wry.db —— IPv6，ZX 公网 IPv6 库，国家/地区 + 国内省市 + 运营商；
+3. 两个库都未收录时，可选在线补查（默认开启，可关）。
 
 查询策略：
 - 内网 / 保留地址本地判定，不出网；
-- 任一库判定为「中国」→ 用中文库结果（省市 + 运营商）；
-- 判定为境外 → 优先用 GeoLite2 的城市（比注册地更接近实际位置）；
+- IPv4 走 ip2region，IPv6 走 zxipv6wry，各管一个协议版本；
 - 结果写入 SQLite 缓存并常驻内存，重启后无需重新查询。
 
-离线库查找顺序：GEO_DB_PATH / GEO_GEOLITE2_PATH → /data → /opt/geo，
+离线库查找顺序：GEO_DB_PATH / GEO_ZXIPV6_PATH → /data → /opt/geo，
 缺失时按 GEO_AUTO_DOWNLOAD 自动下载。
 """
 from __future__ import annotations
@@ -42,9 +41,9 @@ IDX_SIZE_V6 = 38   # 16 + 16 + 2 + 4
 DB_NAME_V4 = "ip2region_v4.xdb"
 DB_NAME_V6 = "ip2region_v6.xdb"
 DB_NAME_LEGACY = "ip2region.xdb"
-DB_NAME_GEOLITE = "GeoLite2-City.mmdb"
+DB_NAME_ZXIPV6 = "zxipv6wry.db"
 
-# 下载镜像，按顺序尝试（国内优先走 jsDelivr / ghproxy）
+# ip2region 下载镜像，按顺序尝试（国内优先走 jsDelivr / ghproxy）
 MIRRORS = (
     "https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
     "https://fastly.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
@@ -53,16 +52,17 @@ MIRRORS = (
     "https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
 )
 
-# GeoLite2-City 由 adysec/IP_database 每日从 MaxMind 构建并发布（约 50 MB）
-GEOLITE_MIRRORS = (
-    "https://ip.adysec.com/geolite/GeoLite2-City.mmdb",
-    "https://gh-proxy.com/https://raw.githubusercontent.com/adysec/IP_database/main/geolite/GeoLite2-City.mmdb",
-    "https://ghfast.top/https://raw.githubusercontent.com/adysec/IP_database/main/geolite/GeoLite2-City.mmdb",
-    "https://raw.githubusercontent.com/adysec/IP_database/main/geolite/GeoLite2-City.mmdb",
+# zxipv6wry.db 由 xjx79/ipv6wry.db 每日跟随 ZX 官网更新（约 2.6 MB）
+ZXIPV6_MIRRORS = (
+    "https://cdn.jsdelivr.net/gh/xjx79/ipv6wry.db@master/ipv6wry.db",
+    "https://fastly.jsdelivr.net/gh/xjx79/ipv6wry.db@master/ipv6wry.db",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/xjx79/ipv6wry.db/master/ipv6wry.db",
+    "https://ghfast.top/https://raw.githubusercontent.com/xjx79/ipv6wry.db/master/ipv6wry.db",
+    "https://raw.githubusercontent.com/xjx79/ipv6wry.db/master/ipv6wry.db",
 )
 
 MIN_DB_BYTES = 4 * 1024 * 1024
-MIN_MMDB_BYTES = 8 * 1024 * 1024
+MIN_ZX_BYTES = 256 * 1024
 
 # RFC 5737 / 2544 等文档与测试网段：不影响真实流量，单独标注避免误判成某个国家
 RESERVED_NETS = (
@@ -72,6 +72,7 @@ RESERVED_NETS = (
     (ipaddress.ip_network("198.18.0.0/15"), "基准测试"),
     (ipaddress.ip_network("192.0.0.0/24"), "保留地址"),
     (ipaddress.ip_network("240.0.0.0/4"), "保留地址"),
+    (ipaddress.ip_network("2001:db8::/32"), "文档地址"),
 )
 
 # 常见国家/地区英文名 -> 中文，避免界面上出现 "United States"
@@ -139,10 +140,9 @@ def _is_private(ip: ipaddress._BaseAddress) -> tuple[bool, str]:
         return True, "组播"
     if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"):
         return True, "运营商内网"
-    if isinstance(ip, ipaddress.IPv4Address):
-        for net, tag in RESERVED_NETS:
-            if ip in net:
-                return True, tag
+    for net, tag in RESERVED_NETS:
+        if ip.version == net.version and ip in net:
+            return True, tag
     if ip.is_private:
         return True, "局域网"
     if ip.is_reserved:
@@ -287,59 +287,158 @@ class XdbReader:
             self._fh.close()
 
 
-# --------------------------------------------------------------- mmdb 读取
-def _zh_name(node) -> str:
-    """GeoLite2 的 names 同时带多语言，优先简体中文。"""
-    if not isinstance(node, dict):
-        return ""
-    names = node.get("names") or {}
-    for key in ("zh-CN", "zh", "en"):
-        value = _clean(names.get(key))
-        if value:
-            return value
-    return ""
+# --------------------------------------------------------------- IPv6 库读取
+def split_location(loc: str) -> tuple[str, str, str]:
+    """zxipv6wry 的定位字段用制表符分隔：国家 / 省 / 市。"""
+    raw = (loc or "").replace("|", "\t")
+    parts = [p.strip() for p in raw.split("\t") if p.strip()]
+    if not parts:
+        return "", "", ""
+    return parts[0], (parts[1] if len(parts) > 1 else ""), (parts[2] if len(parts) > 2 else "")
 
 
-class MmdbReader:
-    """GeoLite2-City（MaxMind DB 格式）读取器，支持 IPv4 / IPv6。
+def format_zxipv6(ip: str, loc: str, isp: str) -> dict:
+    """把 zxipv6wry 的「定位 / 运营商」转成界面用的短标签。"""
+    country, province, city = split_location(loc)
+    if not country:
+        return _geo(ip, "", "unknown", "zxipv6")
+    label = compose_label(country, province, city, isp)
+    if not label:
+        return _geo(ip, "", "unknown", "zxipv6")
+    return _geo(ip, label, "public", "zxipv6", country, province, city, isp)
 
-    maxminddb 是 MaxMind 官方 Python 库，mmap 模式线程安全，
-    单次查询同样在微秒级。
+
+class Zxipv6Reader:
+    """ZX IPv6 库（zxipv6wry.db，IPDB 格式）只读查询器。
+
+    文件结构：32 字节文件头 + 记录区 + 索引区。
+    - 头 0..3    "IPDB"
+    - 头 4..5    版本号（1 = 每条记录 2 个字段）
+    - 头 6       偏移宽度（3 字节）
+    - 头 7       IP 宽度（8 = 取 IPv6 前 64 位建索引）
+    - 头 8..15   记录数
+    - 头 16..23  索引区起始偏移
+    - 头 24      地址字段数（版本 2 起）
+    索引项：8 字节前缀 + N 字节小端偏移。
+    记录：连续 N 个以 \0 结尾的 UTF-8 字符串，0x02 开头表示重定向。
     """
 
     def __init__(self, path: str):
-        import maxminddb  # 延迟导入：没装依赖时只影响这一路，不影响 ip2region
         self.path = path
-        self._reader = maxminddb.open_database(path, mode=maxminddb.MODE_MMAP)
-        meta = self._reader.metadata()
-        self.build_epoch = int(getattr(meta, "build_epoch", 0) or 0)
-        self.db_type = str(getattr(meta, "database_type", "GeoLite2-City"))
+        self._fh = open(path, "rb")
+        try:
+            self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+        except Exception:
+            self._fh.close()
+            raise
+        mm = self._mm
+        if len(mm) < 32 or mm[0:4] != b"IPDB":
+            self.close()
+            raise ValueError("文件头不是 IPDB")
+        self.version = struct.unpack_from("<H", mm, 4)[0]
+        self.off_len = mm[6]
+        self.ip_len = mm[7]
+        if self.ip_len != 8:
+            self.close()
+            raise ValueError(f"不支持的 IP 宽度 {self.ip_len}（需 IPv6 库）")
+        if not 1 <= self.off_len <= 8:
+            self.close()
+            raise ValueError(f"无效的偏移宽度 {self.off_len}")
+        self.count = struct.unpack_from("<Q", mm, 8)[0]
+        self.base = struct.unpack_from("<Q", mm, 16)[0]
+        self.seg_len = mm[24] if self.version != 1 else 2
+        self.index_size = 8 + self.off_len
+        real = (len(mm) - self.base) // self.index_size if len(mm) > self.base else 0
+        if real < self.count:
+            self.count = real
+        if self.count <= 0:
+            self.close()
+            raise ValueError("索引区为空")
+        self.created_at = self._parse_created()
 
     @property
     def size(self) -> int:
-        return os.path.getsize(self.path)
+        return len(self._mm)
 
-    def search(self, ip: str) -> tuple[str, str, str] | None:
+    def _index(self, i: int) -> tuple[int, int]:
+        pos = self.base + i * self.index_size
+        ip = struct.unpack_from("<Q", self._mm, pos)[0]
+        off = int.from_bytes(self._mm[pos + 8:pos + 8 + self.off_len], "little")
+        return ip, off
+
+    def _cstring(self, start: int) -> tuple[str, int]:
+        end = self._mm.find(b"\x00", start)
+        if end < 0:
+            return "", len(self._mm)
+        return self._mm[start:end].decode("utf-8", "replace"), end + 1
+
+    def _read_record(self, pos: int) -> tuple[str, str]:
+        out: list[str] = []
+        for _ in range(self.seg_len):
+            if pos >= len(self._mm):
+                break
+            typ = self._mm[pos]
+            if typ == 2:  # 重定向：3 字节小端偏移
+                target = int.from_bytes(self._mm[pos + 1:pos + 4], "little")
+                text, _ = self._cstring(target)
+                out.append(text)
+                pos += 4
+            elif typ == 1:  # 已废弃，跳过标志位
+                text, pos = self._cstring(pos + 1)
+                out.append(text)
+            else:
+                text, pos = self._cstring(pos)
+                out.append(text)
+        while len(out) < 2:
+            out.append("")
+        return out[0], out[1]
+
+    def _parse_created(self) -> int:
+        """版本记录里带 'ZX公网IPv6库 20210511版'，取出日期。"""
         try:
-            data = self._reader.get(ip)
+            loc, isp = self._read_record(self._index(self.count - 1)[1])
         except Exception:
+            return 0
+        run = ""
+        for ch in f"{loc} {isp}":
+            if ch.isdigit():
+                run += ch
+                if len(run) == 8:
+                    try:
+                        return int(time.mktime(time.strptime(run, "%Y%m%d")))
+                    except Exception:
+                        run = ""
+            else:
+                run = ""
+        return 0
+
+    def search(self, ip: str) -> tuple[str, str] | None:
+        """返回 (定位, 运营商)；IPv6 只比较前 64 位。"""
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
             return None
-        if not data:
+        if addr.version != 6:
             return None
-        country = _zh_name(data.get("country"))
-        if not country:
+        needle = int(addr) >> 64
+        lo, hi = 0, self.count - 1
+        if needle < self._index(0)[0]:
             return None
-        subs = data.get("subdivisions") or []
-        # 中国的 subdivisions[0] 是省；国外是州/省，取最细一级
-        province = _zh_name(subs[-1]) if subs else ""
-        city = _zh_name(data.get("city"))
-        return country, province, city
+        if needle >= self._index(hi)[0]:
+            return self._read_record(self._index(hi)[1])
+        while lo + 1 < hi:
+            mid = (lo + hi) >> 1
+            if self._index(mid)[0] <= needle:
+                lo = mid
+            else:
+                hi = mid
+        return self._read_record(self._index(lo)[1])
 
     def close(self) -> None:
         try:
-            self._reader.close()
-        except Exception:
-            pass
+            self._mm.close()
+        finally:
+            self._fh.close()
 
 
 # --------------------------------------------------------------- 离线库下载
@@ -405,21 +504,21 @@ def download_db(dest: str, log_fn=log) -> str | None:
     return None
 
 
-def mmdb_candidates() -> list[str]:
-    """GeoLite2-City 的可能路径。"""
+def zx_candidates() -> list[str]:
+    """zxipv6wry.db 的可能路径。"""
     paths: list[str] = []
-    custom = cfg.GEO_GEOLITE2_PATH
+    custom = cfg.GEO_ZXIPV6_PATH
     if custom:
         if os.path.isdir(custom):
-            paths.append(os.path.join(custom, DB_NAME_GEOLITE))
+            paths.append(os.path.join(custom, DB_NAME_ZXIPV6))
         else:
             paths.append(custom)
     data_dir = os.path.dirname(os.path.abspath(cfg.DB_PATH)) or "/data"
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     paths.extend([
-        os.path.join(data_dir, DB_NAME_GEOLITE),
-        f"/opt/geo/{DB_NAME_GEOLITE}",
-        os.path.join(here, "data", DB_NAME_GEOLITE),
+        os.path.join(data_dir, DB_NAME_ZXIPV6),
+        f"/opt/geo/{DB_NAME_ZXIPV6}",
+        os.path.join(here, "data", DB_NAME_ZXIPV6),
     ])
     seen, out = set(), []
     for p in paths:
@@ -435,15 +534,15 @@ def _mirror_list(url: str, defaults: tuple[str, ...]) -> tuple[str, ...]:
     return defaults
 
 
-def download_mmdb(dest: str, log_fn=log) -> str | None:
-    """下载 GeoLite2-City.mmdb（约 50 MB），成功返回路径。"""
+def download_zxipv6(dest: str, log_fn=log) -> str | None:
+    """下载 zxipv6wry.db（约 2.6 MB），成功返回路径。"""
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     tmp = dest + ".part"
-    for url in _mirror_list(cfg.GEO_GEOLITE2_URL, GEOLITE_MIRRORS):
+    for url in _mirror_list(cfg.GEO_ZXIPV6_URL, ZXIPV6_MIRRORS):
         try:
-            log_fn.info("下载 GeoLite2 库：%s", url)
+            log_fn.info("下载 IPv6 归属地库：%s", url)
             req = urllib.request.Request(url, headers={"User-Agent": "nas-traffic-monitor"})
-            with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as fh:
+            with urllib.request.urlopen(req, timeout=90) as resp, open(tmp, "wb") as fh:
                 total = 0
                 while True:
                     chunk = resp.read(262144)
@@ -451,15 +550,16 @@ def download_mmdb(dest: str, log_fn=log) -> str | None:
                         break
                     fh.write(chunk)
                     total += len(chunk)
-            if total < MIN_MMDB_BYTES:
+            if total < MIN_ZX_BYTES:
                 raise ValueError(f"文件过小（{total} 字节）")
-            probe = MmdbReader(tmp)
+            probe = Zxipv6Reader(tmp)
             probe.close()
             os.replace(tmp, dest)
-            log_fn.info("GeoLite2 库已就绪：%s（%.1f MB）", dest, total / 1048576)
+            log_fn.info("IPv6 归属地库已就绪：%s（%.1f MB）", dest, total / 1048576)
             return dest
         except Exception as exc:
-            log_fn.warning("GeoLite2 镜像不可用 %s：%s", url.split("/")[2] if "://" in url else url, exc)
+            log_fn.warning("IPv6 库镜像不可用 %s：%s",
+                           url.split("/")[2] if "://" in url else url, exc)
             try:
                 if os.path.exists(tmp):
                     os.remove(tmp)
@@ -547,9 +647,9 @@ class GeoResolver:
         self._mem: OrderedDict[str, dict] = OrderedDict()
         self._neg: dict[str, float] = {}
         self._db: XdbReader | None = None
-        self._mmdb: MmdbReader | None = None
+        self._zx: Zxipv6Reader | None = None
         self._db_path = ""
-        self._mmdb_path = ""
+        self._zx_path = ""
         self._db_err = ""
         self._queue: queue.Queue[str] = queue.Queue(maxsize=1024)
         self._workers: list[threading.Thread] = []
@@ -564,7 +664,7 @@ class GeoResolver:
             return
         self._started = True
         self._load_db()
-        missing = self._db is None or (cfg.GEO_GEOLITE2 and self._mmdb is None)
+        missing = self._db is None or (cfg.GEO_ZXIPV6 and self._zx is None)
         if missing and cfg.GEO_AUTO_DOWNLOAD:
             t = threading.Thread(target=self._download_worker, name="geo-download", daemon=True)
             t.start()
@@ -588,17 +688,17 @@ class GeoResolver:
                         break
                     self._db_err = "ip2region 下载失败，可手动放置 xdb 到 /data"
                     break
-            if self._mmdb is None and cfg.GEO_GEOLITE2:
-                for path in mmdb_candidates():
+            if self._zx is None and cfg.GEO_ZXIPV6:
+                for path in zx_candidates():
                     if os.path.exists(path):
                         continue
                     if not os.access(os.path.dirname(path) or ".", os.W_OK):
                         continue
-                    if download_mmdb(path):
-                        self._load_mmdb(path)
+                    if download_zxipv6(path):
+                        self._load_zx(path)
                         break
                     if not self._db_err:
-                        self._db_err = "GeoLite2 下载失败，可手动放置 mmdb 到 /data"
+                        self._db_err = "IPv6 库下载失败，可手动放置 zxipv6wry.db 到 /data"
                     break
         finally:
             self._downloading = max(0, self._downloading - 1)
@@ -621,28 +721,27 @@ class GeoResolver:
                  path, reader.version, reader.ip_version, reader.size / 1048576)
         return True
 
-    def _load_mmdb(self, path: str) -> bool:
-        if not cfg.GEO_GEOLITE2:
+    def _load_zx(self, path: str) -> bool:
+        if not cfg.GEO_ZXIPV6:
             return False
         try:
-            reader = MmdbReader(path)
-        except ImportError:
-            self._db_err = "未安装 maxminddb，GeoLite2 不可用"
-            log.warning("未安装 maxminddb，跳过 GeoLite2")
-            return False
+            reader = Zxipv6Reader(path)
         except Exception as exc:
             self._db_err = f"{os.path.basename(path)}：{exc}"
-            log.warning("GeoLite2 不可用 %s：%s", path, exc)
+            log.warning("IPv6 归属地库不可用 %s：%s", path, exc)
             return False
-        old, self._mmdb = self._mmdb, reader
-        self._mmdb_path = path
+        old, self._zx = self._zx, reader
+        self._zx_path = path
         if old is not None:
             try:
                 old.close()
             except Exception:
                 pass
-        log.info("GeoLite2 已加载：%s（%s, %.1f MB）",
-                 path, reader.db_type, reader.size / 1048576)
+        created = ""
+        if reader.created_at:
+            created = time.strftime("%Y-%m-%d", time.localtime(reader.created_at))
+        log.info("zxipv6wry 已加载：%s（%d 条, %s, %.1f MB）",
+                 path, reader.count, created or "日期未知", reader.size / 1048576)
         return True
 
     def _load_db(self) -> bool:
@@ -654,13 +753,13 @@ class GeoResolver:
                     break
         else:
             ok = True
-        if self._mmdb is None and cfg.GEO_GEOLITE2:
-            for path in mmdb_candidates():
-                if os.path.isfile(path) and self._load_mmdb(path):
+        if self._zx is None and cfg.GEO_ZXIPV6:
+            for path in zx_candidates():
+                if os.path.isfile(path) and self._load_zx(path):
                     ok = True
                     break
         else:
-            ok = ok or self._mmdb is not None
+            ok = ok or self._zx is not None
         return ok
 
     def stop(self) -> None:
@@ -669,7 +768,7 @@ class GeoResolver:
                 self._queue.put_nowait("")
             except queue.Full:
                 pass
-        for reader in (self._db, self._mmdb):
+        for reader in (self._db, self._zx):
             if reader:
                 try:
                     reader.close()
@@ -711,6 +810,9 @@ class GeoResolver:
         except ValueError:
             return _geo(ip, "", "unknown", "none")
 
+        if addr.version == 6 and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+
         private, tag = _is_private(addr)
         if private:
             item = _geo(ip, tag, "private", "local")
@@ -726,48 +828,33 @@ class GeoResolver:
         return _geo(ip, "", "unknown", "pending")
 
     def _offline_lookup(self, ip: str) -> dict | None:
-        """两个离线库联合查询：国内用中文库，境外用 GeoLite2。"""
-        local: dict | None = None
+        """按协议版本分工：IPv4 查 ip2region，IPv6 查 zxipv6wry。"""
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return None
+
+        # IPv4-mapped IPv6（::ffff:1.2.3.4）按 IPv4 处理
+        if addr.version == 6 and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+
+        probe = str(addr)
+        if addr.version == 6:
+            if self._zx is not None:
+                part = self._zx.search(probe)
+                if part:
+                    got = format_zxipv6(ip, part[0], part[1])
+                    if got["label"]:
+                        return got
+            return None
+
         if self._db is not None:
-            region = self._db.search(ip)
+            region = self._db.search(probe)
             if region:
                 got = format_region(ip, region, self._db.layout)
                 if got["label"]:
-                    local = got
-
-        world: dict | None = None
-        if self._mmdb is not None:
-            part = self._mmdb.search(ip)
-            if part:
-                country, province, city = part
-                label = compose_label(country, province, city, "")
-                if label:
-                    world = _geo(ip, label, "public", "geolite2",
-                                 country, province, city, "")
-
-        def is_cn(g: dict) -> bool:
-            return (g.get("country") or "").strip().lower() in ("中国", "china")
-
-        # 中文库认定是中国，且带省市 —— 国内地址以它为准
-        if local and is_cn(local) and (local.get("province") or local.get("city")):
-            return local
-        # 境外地址（或 IPv6）以 GeoLite2 为准：按实际路由定位，比注册地准
-        if world and not is_cn(world):
-            # GeoLite2 只到国家、而中文库能给出城市且国家一致时，合并补全
-            if local and not is_cn(local) and not world.get("city"):
-                same = _foreign_country(world.get("country", "")) == \
-                       _foreign_country(local.get("country", ""))
-                if same and (local.get("city") or local.get("province")):
-                    merged = compose_label(world["country"], local.get("province", ""),
-                                           local.get("city", ""), local.get("isp", ""))
-                    if merged:
-                        return _geo(ip, merged, "public", "merged", world["country"],
-                                    local.get("province", ""), local.get("city", ""),
-                                    local.get("isp", ""))
-            return world
-        if local:
-            return local
-        return world
+                    return got
+        return None
 
     def resolve_many(self, ips) -> dict[str, dict]:
         out: dict[str, dict] = {}
@@ -849,20 +936,20 @@ class GeoResolver:
             parts.append(f"ip2region v{self._db.version}")
             sources.append({"name": "ip2region", "path": self._db_path,
                             "size": self._db.size, "created": d_created})
-        if self._mmdb is not None:
-            m_created = ""
-            if self._mmdb.build_epoch:
-                m_created = time.strftime("%Y-%m-%d", time.localtime(self._mmdb.build_epoch))
-                created = max(created, m_created)
-            total += self._mmdb.size
-            parts.append("GeoLite2")
-            sources.append({"name": "GeoLite2", "path": self._mmdb_path,
-                            "size": self._mmdb.size, "created": m_created})
+        if self._zx is not None:
+            z_created = ""
+            if self._zx.created_at:
+                z_created = time.strftime("%Y-%m-%d", time.localtime(self._zx.created_at))
+                created = max(created, z_created)
+            total += self._zx.size
+            parts.append("ZX IPv6")
+            sources.append({"name": "zxipv6", "path": self._zx_path,
+                            "size": self._zx.size, "created": z_created})
         return {
             "enabled": self.enabled,
             "ready": bool(sources),
             "db": " + ".join(parts),
-            "path": self._db_path or self._mmdb_path,
+            "path": self._db_path or self._zx_path,
             "created": created,
             "size": total,
             "sources": sources,
