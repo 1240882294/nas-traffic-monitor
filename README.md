@@ -1,0 +1,391 @@
+# NAS 流量哨兵
+
+被动式 NAS 入站 / 出站流量监测与访问审计，单个 Docker 容器，自带中文 Web 看板。
+
+它回答三个问题：
+
+1. **谁在访问我的 NAS**——来源 IP、端口、协议、服务、传了多少字节；
+2. **NAS 的数据去了哪里**——出站目的地、内网设备之间的传输量；
+3. **谁被拦在门外**——被防火墙丢弃、被服务拒绝、只发不收的访问尝试。
+
+![界面预览](docs/preview.png)
+
+<sub>截图使用 `SEED_DEMO=1` 的演示数据。更多：<a href="docs/chart.png">趋势图</a> · <a href="docs/blocked.png">拦截明细</a> · <a href="docs/mobile.png">手机端</a></sub>
+
+---
+
+## 一、它是怎么工作的
+
+容器用 Linux `AF_PACKET` 原始套接字在指定网卡上**旁路抓包**，不接管流量、不做代理、不修改任何网络行为，对 NAS 的正常业务零影响。
+
+| 能力 | 实现方式 |
+| --- | --- |
+| 方向（入站/出站） | 谁先发起：目标是本机 = 入站，源是本机 = 出站。每条连接只有一个方向 |
+| 作用域（内网/公网） | 两端是否同一网段：同网段 = 内网，否则 = 公网（互联网、其他 VLAN、VPN） |
+| 连接聚合 | 按 `协议 + 源IP:端口 + 目的IP:端口` 归并成一条连接，双向字节分别累计 |
+| 流量统计 | 按 IP 包总长度（L3 字节）累计；入站 = 进入 NAS，出站 = 离开 NAS，与连接方向无关 |
+| 协议识别 | TCP / UDP / ICMP（含 IPv6、VLAN 标签、分片首包处理） |
+| 服务识别 | 内置 100+ 常见端口（SMB、NFS、DSM 5001、Plex、SSH、RDP…） |
+| 连接状态 | `SYN-ACK` → 已建立；`RST` → 被拒绝；只有 `SYN` 且超时无任何回应 → **被拦截**；UDP 单向无回包 → 无响应 |
+| 持久化 | SQLite（WAL 模式），连接明细 + 分钟级流量序列 + 拦截记录 |
+
+方向和范围是两个独立的维度，所以：
+
+- 家里电脑通过 SMB 往 NAS 传文件 → **入站 + 内网**；
+- NAS 把电影串流给客厅电视 → **出站 + 内网**；
+- 手机在外网看 NAS 上的照片 → **入站 + 公网**；
+- NAS 同步备份到云盘 → **出站 + 公网**。
+
+界面右上角的 `全部网络 / 内网 / 公网` 开关会同时作用于卡片、趋势图、TOP 榜和明细表。
+
+### “被拦截”的判定边界（重要）
+
+没有防火墙日志时，只能根据“对方发了 SYN、本机在 8 秒内一个字都没回”推断为**被拦截**（对应 iptables `DROP`）；本机回了 `RST` 则记为**被拒绝**（对应 `REJECT` 或端口未监听）。
+
+这是推断，不是判决。想拿到防火墙的“口供”，见 [第六节](#六精确识别被拦截的访问可选)。
+
+---
+
+## 二、快速开始
+
+NAS 上需要：Docker + Docker Compose。镜像已由 GitHub Actions 构建好（amd64 / arm64 双架构），NAS 上**不需要编译**，也不需要装 Python。
+
+### 方式 A：直接用 GitHub 上的镜像（推荐）
+
+```bash
+git clone https://github.com/your-github-username/nas-traffic-monitor.git
+cd nas-traffic-monitor
+cp .env.example .env
+```
+
+编辑 `.env`，只改两处：
+
+```ini
+GITHUB_OWNER=your-github-username   # 你的 GitHub 用户名，必须全小写
+CAPTURE_IFACES=auto                 # 不确定网卡名就留 auto
+```
+
+启动：
+
+```bash
+docker compose up -d
+docker compose logs -f
+```
+
+`docker-compose.yml` 里的镜像地址就是：
+
+```yaml
+image: ghcr.io/${GITHUB_OWNER}/nas-traffic-monitor:${IMAGE_TAG:-latest}
+```
+
+也就是拉取 `ghcr.io/<你的用户名>/nas-traffic-monitor:latest`，全程不构建。
+
+看到下面这行就说明抓包已就位：
+
+```
+monitoring interfaces: eth0
+```
+
+浏览器打开 `http://<NAS的IP>:8787`。
+
+> 首次部署想先看界面长什么样：`.env` 里设 `SEED_DEMO=1`，会写入一批演示数据（仅当数据库为空时）。正式使用请改回 `0`。
+
+### 方式 B：本地从源码构建
+
+不想依赖 ghcr.io（或想改代码）：
+
+```bash
+docker compose -f docker-compose.build.yml up -d --build
+```
+
+国内网络拉不动基础镜像时：
+
+```bash
+docker compose -f docker-compose.build.yml build \
+  --build-arg BASE_IMAGE=docker.m.daocloud.io/library/python:3.11-slim \
+  --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+docker compose -f docker-compose.build.yml up -d
+```
+
+### 方式 C：部署到你自己的 GitHub 仓库
+
+仓库里已带好 `.github/workflows/docker-publish.yml`，推送代码即自动出镜像，无需任何手工构建。
+
+**1. 在 GitHub 网页新建仓库**（例如 `nas-traffic-monitor`），不要勾选初始化 README。
+
+**2. 本地关联并推送：**
+
+```bash
+cd nas-traffic-monitor
+git remote add origin https://github.com/<你的用户名>/nas-traffic-monitor.git
+git add -A
+git commit -m "feat: NAS 流量哨兵"
+git push -u origin main
+```
+
+**3. 等待 Actions 完成**：仓库页 `Actions` → `Build and publish image`，约 3–6 分钟（首次含 arm64 交叉编译会慢一些）。
+
+**4. 确认镜像已生成**：仓库页右侧 `Packages` → `nas-traffic-monitor`，地址形如：
+
+```
+ghcr.io/<你的用户名>/nas-traffic-monitor:latest
+```
+
+**5. 之后的日常更新**：`git push` 一次，镜像自动更新；NAS 上 `docker compose pull && docker compose up -d` 即可升级。
+
+#### workflow 做了什么
+
+| 步骤 | 说明 |
+| --- | --- |
+| 触发 | 推送 `main`、打 `v*` 标签、或手动 `Run workflow` |
+| 架构 | `linux/amd64` + `linux/arm64`（群晖/威联通 ARM 机型可直接用） |
+| 标签 | `latest`（main 分支）、`v1.2.3`、`1.2`、`sha-xxxxxxx` |
+| 认证 | 用内置 `GITHUB_TOKEN` 登录 GHCR，不需要配任何 Secret |
+| 缓存 | `type=gha`，二次构建通常 1 分钟内 |
+
+#### 镜像可见性的坑
+
+- **公开仓库**：GHCR 包默认继承仓库可见性，但**首次推送后仍是私有**。到 `Packages` → 包设置 → `Change visibility` 改成 `Public`，NAS 上才能免登录拉取。
+- **私有仓库**：镜像保持私有，每台 NAS 都要先登录一次：
+
+```bash
+echo <你的GitHub个人访问令牌> | docker login ghcr.io -u <你的用户名> --password-stdin
+```
+
+令牌只需 `read:packages` 权限（拉取）或 `write:packages`（推送）。
+
+#### 不想用 GitHub？也可以推到 Docker Hub
+
+把 workflow 里的 `REGISTRY` 改成 `docker.io`、`IMAGE_NAME` 改成 `<用户名>/nas-traffic-monitor`，再加两个 Secret（`DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`），`login-action` 的账号密码换成这两个 Secret 即可。
+
+### 各平台注意
+
+| 平台 | 要点 |
+| --- | --- |
+| 群晖 DSM | 用 SSH 执行 compose；Container Manager 建容器时选 **host 网络**、勾选 **NET_RAW**。网卡名常见 `ovs_eth0` / `bond0`，以 `ip a` 为准 |
+| 威联通 QTS | Container Station 里同样选 host 网络；老机型内核需 4.x 以上 |
+| unRAID | 模板中 Network Type 选 `host`，Extra Parameters 加 `--cap-add=NET_RAW` |
+| 普通 Linux | 直接 compose 即可；SELinux 开启时可加 `--security-opt label=disable` |
+
+**必须用 host 网络**。用 bridge 网络时，容器只能看到自己的 loopback，看不到 NAS 的真实流量。
+
+---
+
+## 三、界面怎么读
+
+**顶部五张卡片**
+
+| 卡片 | 含义 |
+| --- | --- |
+| 入站流量 | 选定区间内**流入 NAS** 的字节总数（对方上传、你从外部拉取都算） |
+| 出站流量 | 选定区间内**流出 NAS** 的字节总数（下载、串流、上传备份都算） |
+| 活跃连接 | 此刻仍在传输/握手中的会话数 |
+| 被拦截访问 | 近 24 小时被丢弃 + 被拒绝 + 无响应的次数（按来源 IP + 端口合并计数） |
+| 内网流量 | 同网段设备与 NAS 之间的流量合计，含 ↓ 入 / ↑ 出，已经包含在入站/出站里 |
+
+**右上角网络范围开关**：`全部网络` / `内网` / `公网`，切换后所有图表与列表同步过滤。
+
+**趋势图**：青色 = 入站、紫色 = 出站；鼠标悬停看具体时刻数值；可切 15 分钟 / 1 小时 / 6 小时 / 24 小时。
+
+**协议分布**：TCP / UDP / ICMP 的流量占比。
+
+**三张 TOP 榜**：谁在主动访问 NAS、NAS 把数据发给了谁、被拦截次数最多的来源 IP。
+
+**明细表**
+
+| 标签页 | 内容 |
+| --- | --- |
+| 全部连接 | 当前条件下所有会话，按最近活动排序 |
+| 入站访问 | 对方主动连 NAS 的会话（可从“公网”范围筛选出外网访问） |
+| 出站去向 | NAS 主动连出去的会话（同步、下载、备份、更新） |
+| 被拦截 | 最近 24 小时的外网拦截/拒绝记录，含尝试次数 |
+
+表头两个流量列以 **NAS 为中心**：`↓ 流入` 是进入 NAS 的字节，`↑ 流出` 是离开 NAS 的字节，与连接方向无关，避免读反。
+
+> 明细表的流量是**这条连接生命周期的累计值**，而顶部卡片是**所选区间内的流量**。一条持续数小时的 SMB 长连接会显示几 GB，但它只把最近几分钟的增量计入 15 分钟卡片。
+
+点击任意 IP 可直接按该 IP 过滤；右上角可导出当前筛选结果为 CSV（Excel 可直接打开）。
+
+## 四、环境变量
+
+### compose 变量（写在 `.env`，影响 docker compose 本身）
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `GITHUB_OWNER` | 无（必填） | 你的 GitHub 用户名，全小写；决定镜像地址 `ghcr.io/<owner>/nas-traffic-monitor` |
+| `IMAGE_TAG` | `latest` | 镜像标签，可指定 `v1.0.0` / `sha-xxxxxxx` 回滚到旧版本 |
+| `DATA_DIR` | `./data` | 数据库落地目录，群晖建议 `/volume1/docker/nas-traffic-monitor/data` |
+
+### 应用变量（写在 `.env` 或 `environment` 里）
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `CAPTURE_IFACES` | `auto` | 抓包网卡，多个用逗号分隔；`auto` 自动挑选有 IPv4 的物理网卡 |
+| `PORT` | `8787` | Web 端口（host 网络下即宿主机端口） |
+| `DB_PATH` | `/data/traffic.db` | SQLite 路径，建议挂载出来 |
+| `EXTRA_LOCAL_NETS` | 空 | 额外视为“内网”的网段，如 `10.8.0.0/24`（VPN 客户端段）；加入后这些访问会算作内网 |
+| `IGNORE_MULTICAST` | `1` | 忽略 mDNS/SSDP 等组播广播噪声 |
+| `SO_RCVBUF_MB` | `16` | 抓包套接字内核缓冲（MB），高吞吐时可调大 |
+| `BLOCK_TIMEOUT` | `8` | SYN 后多少秒无回应判定为被拦截 |
+| `NOREPLY_TIMEOUT` | `20` | UDP/ICMP 单向无回包多久标记无响应 |
+| `FLOW_IDLE_TCP` / `FLOW_IDLE_UDP` | `300` / `60` | 连接空闲多久后从内存移除（明细仍保留在库里） |
+| `RETENTION_DAYS` | `7` | 连接明细保留天数 |
+| `SERIES_RETENTION_DAYS` | `30` | 流量曲线保留天数 |
+| `BLOCK_RETENTION_DAYS` | `30` | 拦截记录保留天数 |
+| `IPTABLES_LOG` | `/var/log/iptables.log` | 可选的 iptables 日志文件 |
+| `SEED_DEMO` | `0` | 首次启动写入演示数据 |
+| `TZ` | `Asia/Shanghai` | 时区，影响“今日流量”和表格时间 |
+
+---
+
+## 五、资源占用与性能
+
+- 常驻内存约 60–120 MB（取决于活跃会话数），CPU 在千兆满速时约 10–25%（ARM 机型更高）。
+- 单进程 Python 解析，**建议总流量不超过 500 Mbps**；万兆 NAS 建议只抓特定网段/端口，或改用 nftables 计数方案。
+- 界面「采集状态」里的**内核丢包**是真实指标。持续出现丢包说明抓不过来，可：
+  - 调大 `SO_RCVBUF_MB`（默认 16）；
+  - 用 `EXTRA_LOCAL_NETS` 缩小关注范围；
+  - 只抓业务网卡，不要抓 Docker bridge。
+
+---
+
+## 六、精确识别“被拦截”的访问（可选）
+
+抓包推断有个盲区：如果 NAS 前面还有路由器 NAT、反向代理或 CDN，包可能根本没到 NAS 网卡。此时让防火墙自己记账最准。
+
+在 NAS 上（或前置路由器上）给 `DROP` 规则加一条 LOG：
+
+```bash
+# 1. 找到 INPUT 链里 DROP 规则的行号
+iptables -L INPUT -n --line-numbers
+
+# 2. 在它前面插一条 LOG（注意把 3 换成实际行号）
+iptables -I INPUT 3 -m limit --limit 60/min -j LOG \
+  --log-prefix "NAS-DROP: " --log-level 4
+```
+
+让 rsyslog 单独落盘 `/etc/rsyslog.d/10-iptables.conf`：
+
+```
+:msg,contains,"NAS-DROP:" /var/log/iptables.log
+& stop
+```
+
+```bash
+systemctl restart rsyslog
+```
+
+然后在 `docker-compose.yml` 里挂载并启用：
+
+```yaml
+volumes:
+  - ${DATA_DIR:-./data}:/data
+  - /var/log/iptables.log:/var/log/iptables.log:ro
+```
+
+重启容器后，命中的丢弃记录会以 **「防火墙丢弃(iptables)」** 的原因写入“被拦截”页，与抓包推断的记录在 60 秒内自动合并计数。
+
+> 群晖的 iptables 日志默认进 `/var/log/messages`，可以直接挂载该文件，`IPTABLES_LOG=/var/log/messages`。
+
+---
+
+## 七、隐私与安全
+
+- 所有数据只存在本机 `./data/traffic.db`，不联网、不上传、无遥测。
+- 只记录五元组和字节数，**不抓取任何包内容**（不解析 HTTP 正文、账号密码等）。
+- 看板默认无登录认证，**不要直接暴露到公网**。只在局域网访问，或放在反向代理 + Basic Auth 后面。
+
+---
+
+## 八、常见问题
+
+**页面一直没数据？**
+1. `docker compose logs` 看是否有 `monitoring interfaces`；
+2. 确认是 host 网络（`docker inspect` 里 `NetworkMode` 为 `host`）；
+3. 确认网卡选对：群晖/威联通常见 `ovs_eth0`、`bond0`；
+4. 在 NAS 上 `ping` 或 `curl` 一下，看「已捕获数据包」是否增长。
+
+**为什么看到 127.0.0.1、169.254.x.x？**
+本机服务互调、DHCP 自动地址，属于正常现象，可在筛选里搜索排除。
+
+**入站流量很大，但我没在上传？**
+入站 = 进入 NAS 的字节。你从 NAS 下载文件时，数据从 NAS 流出（出站）；别人往 NAS 传文件、或 NAS 从外网拉数据，才计入入站。
+
+**为什么局域网电脑访问 NAS 也算“入站”？**
+“入站/出站”只描述**谁发起连接**，不区分内外网。局域网电脑连 NAS 的 SMB 就是入站 + 内网。想看纯外部访问，把右上角切到“公网”。
+
+**内网流量卡片和入站/出站加起来对不上？**
+内网流量是同一批流量的另一个切面（按网段划分），已经包含在入站/出站里，不是额外相加的第四类流量。
+
+**为什么某些连接显示“被拦截”，但服务其实是开的？**
+抓包点不在真实路径上（OVS/bond/前置代理），或者对方是扫描器只发了 SYN。结合「被拦截」页的来源 IP 和端口判断。
+
+**重启容器后历史还在吗？**
+在。`./data` 已挂载，连接明细和曲线都会保留，趋势图会从数据库回填近 6 小时。
+
+**`docker compose up` 报“请在 .env 中设置 GITHUB_OWNER”？**
+没建 `.env`，或里面还是 `your-github-username`。执行 `cp .env.example .env` 并填入真实用户名（全小写）。
+
+**拉取镜像报 `unauthorized` / `denied` / `manifest unknown`？**
+按顺序排查：
+1. `manifest unknown` → 仓库还没跑过 Actions，或仓库名/用户名拼错；
+2. `denied` → 包还是私有。打开 `https://github.com/<用户名>?tab=packages` → 该包 → `Package settings` → `Change visibility` → `Public`；
+3. 私有仓库 → 每台 NAS 先 `docker login ghcr.io -u <用户名> --password-stdin`，令牌勾选 `read:packages`；
+4. 国内网络拉不动 ghcr.io → 改用 `docker-compose.build.yml` 本地构建，或给 Docker 配代理。
+
+**Actions 里的构建步骤失败？**
+先看是不是把项目放进了子目录（仓库根目录必须直接有 `Dockerfile`）。其次看 arm64 步骤是否因 QEMU 超时，重跑一次通常就好。
+
+---
+
+## 九、HTTP 接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/dashboard?range=15m&tab=all&scope=all&proto=all&q=` | 看板一次取全量数据 |
+| GET | `/api/flows?range=1h&direction=inbound&scope=wan` | 连接明细 |
+| GET | `/api/blocked?range=24h` | 拦截记录 |
+| GET | `/api/export.csv?range=24h&tab=all&scope=all` | 导出 CSV |
+| GET | `/api/health` | 健康检查（抓包异常时返回 503） |
+| GET | `/api/meta` | 节点、网卡、本机地址 |
+
+`range` 支持 `15m` / `1h` / `6h` / `24h` / `7d`；`tab` 支持 `all` / `inbound` / `outbound` / `blocked`；`scope` 支持 `all` / `lan` / `wan`。
+
+---
+
+## 十、本地开发与自检
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+
+# 不抓包，仅跑逻辑自检（35 项）
+python3 scripts/selftest.py
+
+# 本地起服务（需要 root 才能抓包）
+sudo CAPTURE_IFACES=eth0 DB_PATH=./data/dev.db python3 -m uvicorn app.main:app --port 8787
+```
+
+目录结构：
+
+```
+.github/workflows/
+  docker-publish.yml  推送即构建 amd64/arm64 镜像并发布到 GHCR
+app/
+  capture.py   原始套接字抓包 + 协议解析
+  flows.py     连接表、方向判定、状态与被拦截判定
+  storage.py   SQLite 读写与聚合查询
+  logwatch.py  iptables 日志解析（可选）
+  demo.py      演示数据
+  main.py      FastAPI 接口 + 静态看板
+  static/      前端（原生 JS + Canvas，无外部 CDN 依赖）
+scripts/
+  selftest.py       离线自检
+  setup-github.sh   一键改 .env + 关联远程仓库 + 推送
+docker-compose.yml        拉取 ghcr.io 上的镜像（生产用）
+docker-compose.build.yml  本地源码构建（离线/改代码用）
+```
+
+## License
+
+MIT
