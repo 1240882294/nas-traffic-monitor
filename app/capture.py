@@ -105,7 +105,9 @@ class Sniffer(threading.Thread):
         self.ifaces = ifaces
         self.table = table
         self.local = local_nets
-        self._stop = threading.Event()
+        # 不能用 _stop 命名：threading.Thread 内部有 _stop() 方法，
+        # 覆盖后线程结束时 is_alive() 会调用它并抛 TypeError
+        self._stop_evt = threading.Event()
         self.sockets: list[socket.socket] = []
         self.sock_iface: dict[int, str] = {}
         self.error = ""
@@ -115,7 +117,7 @@ class Sniffer(threading.Thread):
         self.last_stats = 0.0
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_evt.set()
 
     def open(self) -> None:
         for name in self.ifaces:
@@ -152,7 +154,7 @@ class Sniffer(threading.Thread):
             self.error = str(exc)
             return
         table = self.table
-        while not self._stop.is_set():
+        while not self._stop_evt.is_set():
             try:
                 ready, _, _ = select.select(self.sockets, [], [], 1.0)
             except (OSError, ValueError):
@@ -203,5 +205,5 @@ class Sniffer(threading.Thread):
             "drops": self.drops,
             "parse_errors": self.parse_errors,
             "error": self.error,
-            "running": self.is_alive() and not self._stop.is_set(),
+            "running": self.is_alive() and not self._stop_evt.is_set(),
         }

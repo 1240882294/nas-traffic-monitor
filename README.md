@@ -266,7 +266,7 @@ ghcr.io/<你的用户名>/nas-traffic-monitor:latest
 | --- | --- |
 | 触发 | 推送 `main`、打 `v*` 标签、或手动 `Run workflow` |
 | 架构 | `linux/amd64` + `linux/arm64`（群晖/威联通 ARM 机型可直接用） |
-| 标签 | 推 `main` 时打 `latest` 与 `sha-xxxxxxx`；打 `v1.4.1` 这类 git tag 时才额外生成 `1.4.1`、`1.4` |
+| 标签 | 推 `main` 时打 `latest` 与 `sha-xxxxxxx`；打 `v1.4.2` 这类 git tag 时才额外生成 `1.4.2`、`1.4` |
 | 认证 | 用内置 `GITHUB_TOKEN` 登录 GHCR，不需要配任何 Secret |
 | 缓存 | `type=gha`，二次构建通常 1 分钟内 |
 
@@ -317,7 +317,10 @@ echo <你的GitHub个人访问令牌> | docker login ghcr.io -u <你的用户名
 
 **协议分布**：TCP / UDP / ICMP 的流量占比。
 
-**三张 TOP 榜**：谁在主动访问 NAS、NAS 把数据发给了谁、被拦截次数最多的来源 IP。每个公网 IP 下方一行小字是归属地，右侧直接列出**被尝试的端口号**（如 `:22 :445 :21`），超过三个则显示 `+N`，鼠标悬停可看完整端口清单。
+**三张 TOP 榜**：谁在主动访问 NAS、NAS 把数据发给了谁、被拦截次数最多的来源 IP。
+
+- 来源榜与去向榜：每个公网 IP 下方是归属地，再下一行是 **协议徽章 + 端口号**（`TCP` `:443` `:5000`，超过三个折叠成 `+N`）。来源榜显示的是对方访问的 **NAS 服务端口**，去向榜显示的是 NAS 连接的 **目标端口**，连接数右对齐在同一行，所以没有归属地的内网 IP 不会多出空行。
+- 被拦截榜：端口直接列在归属地右侧（`:22 :445 :21`），按被尝试次数排序，鼠标悬停可看完整清单。
 
 **流量汇总**（页面中部）
 
@@ -562,7 +565,7 @@ volumes:
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 
-# 不抓包，仅跑逻辑自检（71 项）
+# 不抓包，仅跑逻辑自检（74 项）
 python3 scripts/selftest.py
 
 # 本地起服务（需要 root 才能抓包）

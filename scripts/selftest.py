@@ -253,6 +253,29 @@ def test_summary():
     hits = [b["hits"] for b in st.query_blocked(now - 3600, order="hits")]
     check("按尝试次数排序", hits == sorted(hits, reverse=True), str(hits))
 
+    # TOP 榜要带回「被访问的端口」与协议构成
+    def _row(key, cip, cport, sip, sport, proto, direction, nbytes):
+        return {"key": key, "proto": proto, "client_ip": cip, "client_port": cport,
+                "server_ip": sip, "server_port": sport, "direction": direction,
+                "scope": "wan", "service": "", "status": "established", "iface": "eth0",
+                "bytes_in": nbytes, "bytes_out": nbytes // 4, "pkts_in": 3, "pkts_out": 2,
+                "first_seen": now - 60, "last_seen": now - 5}
+
+    st.upsert_flows([
+        _row("s1", "45.1.1.1", 41001, "192.168.1.10", 445, "tcp", "inbound", 90_000_000),
+        _row("s2", "45.1.1.1", 41002, "192.168.1.10", 5000, "tcp", "inbound", 10_000_000),
+        _row("s3", "45.1.1.1", 41003, "192.168.1.10", 53, "udp", "inbound", 5_000_000),
+        _row("d1", "192.168.1.10", 51001, "8.8.8.8", 53, "udp", "outbound", 7_000_000),
+    ])
+    top = next((t for t in st.top_talkers(now - 3600, "src") if t["ip"] == "45.1.1.1"), None)
+    check("来源榜带被访问端口",
+          bool(top) and 445 in top["port_list"] and 53 in top["port_list"], str(top))
+    check("来源榜带协议构成",
+          bool(top) and top["protos"] == ["tcp", "udp"] and top["conns"] == 3, str(top))
+    dst = next((t for t in st.top_talkers(now - 3600, "dst") if t["ip"] == "8.8.8.8"), None)
+    check("去向榜带目标端口与协议",
+          bool(dst) and dst["port_list"] == [53] and dst["protos"] == ["udp"], str(dst))
+
     old_day = (date.today() - timedelta(days=100)).isoformat()
     mid_day = (date.today() - timedelta(days=3)).isoformat()
     st.seed_daily([(old_day, "inbound", "tcp", 999, 1),
@@ -268,7 +291,7 @@ def test_summary():
                                (int(now) - 48 * 3600,)).fetchone()["c"]
         flows_left = st.conn.execute("SELECT COUNT(*) AS c FROM flows").fetchone()["c"]
     check("超过 48 小时的分钟序列被清理", left == 0, str(left))
-    check("48 小时内的连接仍可追溯", flows_left == 1, str(flows_left))
+    check("48 小时内的连接仍可追溯", flows_left == 5, str(flows_left))
     st.close()
 
 

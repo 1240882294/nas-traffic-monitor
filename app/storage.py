@@ -454,33 +454,49 @@ class Store:
                 sorted(result.items(), key=lambda kv: kv[1], reverse=True) if v > 0]
 
     def top_talkers(self, since: float, kind: str, limit: int = 8,
-                    scope: str = "all") -> list[dict]:
-        if kind == "src":
-            sql = """SELECT client_ip AS ip, SUM(bytes_in + bytes_out) AS bytes,
-                            SUM(bytes_in) AS bytes_in, SUM(bytes_out) AS bytes_out,
-                            COUNT(*) AS conns
-                     FROM flows WHERE direction='inbound' AND last_seen >= ?"""
-            args: list = [since]
-        else:
-            sql = """SELECT server_ip AS ip, SUM(bytes_in + bytes_out) AS bytes,
-                            SUM(bytes_in) AS bytes_in, SUM(bytes_out) AS bytes_out,
-                            COUNT(*) AS conns
-                     FROM flows WHERE direction='outbound' AND last_seen >= ?"""
-            args = [since]
+                    scope: str = "all", per_ip: int = 3) -> list[dict]:
+        """来源 / 去向排行。除流量与连接数，还带回被访问的服务端口和协议构成，
+        这样一眼能看出「这个 IP 连的是 SSH 还是 Web」。"""
+        ip_col = "client_ip" if kind == "src" else "server_ip"
+        direction = "inbound" if kind == "src" else "outbound"
+        sql = f"""SELECT {ip_col} AS ip, server_port AS port, proto,
+                         SUM(bytes_in + bytes_out) AS bytes,
+                         SUM(bytes_in) AS bytes_in, SUM(bytes_out) AS bytes_out,
+                         COUNT(*) AS conns
+                  FROM flows WHERE direction = ? AND last_seen >= ?"""
+        args: list = [direction, since]
         if scope in ("lan", "wan"):
             sql += " AND scope = ?"
             args.append(scope)
-        sql += " GROUP BY ip ORDER BY bytes DESC LIMIT ?"
-        args.append(limit)
+        sql += " GROUP BY ip, server_port, proto"
         with self.lock:
             rows = self.conn.execute(sql, args).fetchall()
-        total = sum((r["bytes"] or 0) for r in rows) or 1
-        out = []
+
+        buckets: dict[str, dict] = {}
         for row in rows:
-            d = dict(row)
-            d["share"] = round((d["bytes"] or 0) / total * 100, 1)
-            out.append(d)
-        return out
+            ip = row["ip"] or ""
+            item = buckets.setdefault(ip, {"ip": ip, "bytes": 0, "bytes_in": 0,
+                                           "bytes_out": 0, "conns": 0,
+                                           "port_hits": {}, "proto_hits": {}})
+            item["bytes"] += row["bytes"] or 0
+            item["bytes_in"] += row["bytes_in"] or 0
+            item["bytes_out"] += row["bytes_out"] or 0
+            item["conns"] += row["conns"] or 0
+            if row["port"]:
+                item["port_hits"][row["port"]] = item["port_hits"].get(row["port"], 0) + (row["conns"] or 0)
+            if row["proto"]:
+                item["proto_hits"][row["proto"]] = item["proto_hits"].get(row["proto"], 0) + (row["conns"] or 0)
+
+        items = sorted(buckets.values(), key=lambda x: x["bytes"], reverse=True)[:limit]
+        total = sum((i["bytes"] or 0) for i in items) or 1
+        for item in items:
+            ports = sorted(item.pop("port_hits").items(), key=lambda kv: (-kv[1], kv[0]))
+            item["port_list"] = [p for p, _ in ports[:per_ip]]
+            item["port_rest"] = max(0, len(ports) - per_ip)
+            protos = sorted(item.pop("proto_hits").items(), key=lambda kv: (-kv[1], kv[0]))
+            item["protos"] = [p for p, _ in protos]
+            item["share"] = round((item["bytes"] or 0) / total * 100, 1)
+        return items
 
     def top_blocked(self, since: float, limit: int = 8, per_ip: int = 4) -> list[dict]:
         """被拦截来源排行。按 IP 汇总，同时带回该 IP 被尝试最多的前几个端口，

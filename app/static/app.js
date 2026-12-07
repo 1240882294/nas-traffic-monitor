@@ -438,6 +438,22 @@ function renderDonut(items) {
   }).join('');
 }
 
+/* 协议 + 端口：让「谁在访问 / 访问的什么服务」在同一行看完。
+   连接数也放在这一行右侧，这样没有归属地的内网 IP 不会多出一行空白。 */
+function portsRow(it, subText) {
+  const ports = it.port_list || [];
+  const protos = it.protos || [];
+  const sub = subText ? `<span class="bar-sub">${subText}</span>` : '';
+  if (!ports.length && !protos.length) {
+    return sub ? `<div class="bar-ports">${sub}</div>` : '';
+  }
+  const chips = protos.slice(0, 3)
+    .map((p) => `<span class="pchip ${esc(p)}">${esc((p || '').toUpperCase())}</span>`).join('');
+  const portChips = ports.map((p) => `<span class="port-chip">:${p}</span>`).join('');
+  const rest = it.port_rest ? `<span class="port-chip more">+${it.port_rest}</span>` : '';
+  return `<div class="bar-ports">${chips}${portChips}${rest}${sub}</div>`;
+}
+
 function renderBars(sel, items, kind, subFn) {
   const box = $(sel);
   if (!items || !items.length) {
@@ -447,12 +463,14 @@ function renderBars(sel, items, kind, subFn) {
   const max = Math.max(...items.map((i) => i.bytes || 0), 1);
   box.innerHTML = items.slice(0, 6).map((it) => {
     const w = Math.max(2, ((it.bytes || 0) / max) * 100);
+    const geo = geoLine(it.geo);
     return `<div class="bar-item">
       <div class="bar-top">
         <span class="bar-ip" data-ip="${esc(it.ip)}">${esc(it.ip)}</span>
         <span class="bar-val">${fmtBytes(it.bytes)}</span>
-        <span class="bar-meta">${geoLine(it.geo)}<span class="bar-sub">${subFn(it)}</span></span>
+        ${geo ? `<span class="bar-meta">${geo}</span>` : ''}
       </div>
+      ${portsRow(it, subFn(it))}
       <div class="bar-track"><div class="bar-fill" style="width:${w.toFixed(1)}%"></div></div>
     </div>`;
   }).join('');
