@@ -30,7 +30,7 @@
 | 流量统计 | 按 IP 包总长度（L3 字节）累计；入站 = 进入 NAS，出站 = 离开 NAS，与连接方向无关 |
 | 协议识别 | TCP / UDP / ICMP（含 IPv6、VLAN 标签、分片首包处理） |
 | 服务识别 | 内置 100+ 常见端口（SMB、NFS、DSM 5001、Plex、SSH、RDP…） |
-| IP 归属地 | 内置 ip2region（IPv4）+ zxipv6wry（IPv6）双离线库（共 13 MB）：IPv4 解析到**省 / 市 / 运营商**，IPv6 解析到**国别 / 省市 / 运营商**；内网地址自动标注「局域网」，默认不发任何请求 |
+| IP 归属地 | IPv4 支持**主库 + 兜底库**两段式：优先用你自己放的 `ip2region.xdb`，没收录的 IP 再回落到镜像内置的官方库；IPv6 走 zxipv6wry。解析到**省 / 市 / 运营商**，内网地址自动标注「局域网」，默认不发任何请求 |
 | 连接状态 | `SYN-ACK` → 已建立；`RST` → 被拒绝；只有 `SYN` 且超时无任何回应 → **被拦截**；UDP 单向无回包 → 无响应 |
 | 持久化 | SQLite（WAL 模式），连接明细 + 分钟级流量序列 + 拦截记录 |
 
@@ -172,14 +172,17 @@ services:
       # ---- IP 归属地 ----
       # 1 = 在界面上显示每个 IP 的省市与运营商
       GEO_ENABLED: "1"
-      # 1 = 离线库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB）
+      # 1 = 兜底库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB）
       GEO_AUTO_DOWNLOAD: "1"
       # 1 = 启用 zxipv6wry：IPv6 归属地（国别 + 国内省市）
       GEO_ZXIPV6: "1"
-      # 1 = 两个库都没收录的公网 IP 走在线补查；介意 IP 外发可设 0
+      # 1 = 所有离线库都没收录的公网 IP 走在线补查；介意 IP 外发可设 0
       GEO_ONLINE: "1"
-      # 指定库路径，一般不用填；留空自动查找 /data、/opt/geo
+      # IPv4 主库（自备库，优先）：留空自动加载数据目录下的 ip2region.xdb
       GEO_DB_PATH: ""
+      # IPv4 兜底库：主库没收录时才查，留空用镜像内置的 ip2region_v4.xdb
+      GEO_FALLBACK_DB_PATH: ""
+      # IPv6 库路径，一般不用填；留空自动查找 /data、/opt/geo
       GEO_ZXIPV6_PATH: ""
 
     volumes:
@@ -266,7 +269,7 @@ ghcr.io/<你的用户名>/nas-traffic-monitor:latest
 | --- | --- |
 | 触发 | 推送 `main`、打 `v*` 标签、或手动 `Run workflow` |
 | 架构 | `linux/amd64` + `linux/arm64`（群晖/威联通 ARM 机型可直接用） |
-| 标签 | 推 `main` 时打 `latest` 与 `sha-xxxxxxx`；打 `v1.4.2` 这类 git tag 时才额外生成 `1.4.2`、`1.4` |
+| 标签 | 推 `main` 时打 `latest` 与 `sha-xxxxxxx`；打 `v1.4.3` 这类 git tag 时才额外生成 `1.4.3`、`1.4` |
 | 认证 | 用内置 `GITHUB_TOKEN` 登录 GHCR，不需要配任何 Secret |
 | 缓存 | `type=gha`，二次构建通常 1 分钟内 |
 
@@ -352,23 +355,36 @@ echo <你的GitHub个人访问令牌> | docker login ghcr.io -u <你的用户名
 
 ### 归属地是怎么来的
 
-只保留两个离线库，和 Lucky「IP 地址库」里启用的那两个完全对应（`ip2region` IPv4 + `zxipv6wry` IPv6），按协议版本分工：
+IPv4 走**两段式**：先查你自备的主库，没收录的 IP 再查镜像内置的官方库；IPv6 仍由 `zxipv6wry` 负责。
 
 | 库 | 体积 | 负责 | 说明 |
 | --- | --- | --- | --- |
-| **ip2region_v4** | 11 MB | IPv4 | 国内省市 + 运营商中文名最完整，微秒级 |
-| **zxipv6wry** | 2.6 MB | IPv6 | ZX 公网 IPv6 库，国别 + 国内省市 + 运营商 |
+| **ip2region.xdb**（主库） | 视文件而定 | IPv4 | 你自己放进 `data` 目录的库，**最先查**；没有这个文件就自动跳过 |
+| **ip2region_v4.xdb**（兜底库） | 11 MB | IPv4 | 镜像内置的官方库，主库没收录时才用 |
+| **zxipv6wry.db** | 2.6 MB | IPv6 | ZX 公网 IPv6 库，国别 + 国内省市 + 运营商 |
 
 查询顺序：
 
 | 场景 | 行为 |
 | --- | --- |
 | 内网 / 回环 / 链路本地 / 100.64 / 文档测试段 | 本地判定，显示「局域网」「本机」「文档地址」等，**不查询、不出网** |
-| IPv4 公网 | ip2region：省 / 市 / 运营商，如 `浙江 杭州 · 阿里` |
+| IPv4 公网 | 先主库、再兜底库：省 / 市 / 运营商，如 `浙江 杭州 · 阿里` |
 | IPv6 公网 | zxipv6wry：国别 / 省市 / 运营商，如 `中国 · 中国联通169骨干网`、`德国 Frankfurt Am Main · Google Inc 服务器网段` |
 | IPv4-mapped IPv6（`::ffff:1.2.3.4`） | 自动按 IPv4 查询，不会误判成保留地址 |
-| 两个库都没收录 | `GEO_ONLINE=1` 时先批量调 ip-api.com（一次 100 个），不通再逐个走 HTTPS 的 ipwho.is |
+| 所有离线库都没收录 | `GEO_ONLINE=1` 时先批量调 ip-api.com（一次 100 个），不通再逐个走 HTTPS 的 ipwho.is |
 | 已查过的 IP | 写入 SQLite `geo` 表 + 内存缓存，重启不重查 |
+
+#### 换成自己的 IPv4 库
+
+不想用镜像内置的库，或者有一份更准的 `ip2region.xdb`，按三步换掉：
+
+1. 把 `ip2region.xdb` 放进 compose 里映射到 `/data` 的那个目录（就是数据库文件所在的目录）；
+2. `docker restart nas-traffic-monitor`；
+3. 看板「采集状态 → IP 归属地库」应显示 `ip2region 主库+兜底`，鼠标悬停能看到两个文件的路径、大小与数据日期。
+
+不用改任何环境变量——启动时自动按 `<数据目录>/ip2region.xdb` 找主库。文件放在别处时，再把 `GEO_DB_PATH` 指过去（填文件或目录都行）；主库查不到的地址照旧回落到兜底库，不会出现「换库后反而不如原来全」的情况。
+
+换库或更新库后，由离线库产生的旧缓存会自动清掉（在线补查结果与内网标签保留），界面上的归属地立刻按新库重算。主库和兜底库指向同一个文件时只加载一份。
 
 说明两点：
 
@@ -420,14 +436,15 @@ rm -f ./data/GeoLite2-City.mmdb
 | `SUMMARY_DAYS` | `90` | 日 / 月汇总保留天数，更早的自动覆盖 |
 | `IPTABLES_LOG` | `/var/log/iptables.log` | 可选的 iptables 日志文件 |
 | `GEO_ENABLED` | `1` | 是否显示 IP 归属地；`0` 关闭全部归属地查询 |
-| `GEO_AUTO_DOWNLOAD` | `1` | 离线库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB，仅一次） |
+| `GEO_AUTO_DOWNLOAD` | `1` | 兜底库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB，仅一次） |
 | `GEO_ZXIPV6` | `1` | 是否启用 zxipv6wry（IPv6 归属地）；`0` 关闭后 IPv6 只走在线补查 |
 | `GEO_ZXIPV6_PATH` | 空 | 手动指定 zxipv6wry.db 文件或目录；留空自动查找 `/data`、`/opt/geo` |
 | `GEO_ZXIPV6_URL` | 空 | 自定义 zxipv6wry 下载直链（默认用内置镜像） |
 | `GEO_IP2REGION_URL` | 空 | 自定义 ip2region 下载直链（默认用内置镜像） |
 | `GEO_ONLINE` | `1` | 离线库未收录的公网 IP（含 IPv6）是否在线补查（ip-api / ipwho.is）；`0` = 完全离线 |
 | `GEO_ONLINE_TIMEOUT` | `3` | 在线补查超时（秒） |
-| `GEO_DB_PATH` | 空 | 手动指定 xdb 文件或目录；留空自动查找 `/data`、`/opt/geo` |
+| `GEO_DB_PATH` | 空 | IPv4 **主库**路径（文件或目录）；留空自动加载 `<数据目录>/ip2region.xdb` |
+| `GEO_FALLBACK_DB_PATH` | 空 | IPv4 **兜底库**路径；留空用镜像内置的 `ip2region_v4.xdb` |
 | `SEED_DEMO` | `0` | 首次启动写入演示数据 |
 | `TZ` | `Asia/Shanghai` | 时区，影响“今日流量”和表格时间 |
 

@@ -48,19 +48,25 @@ services:
       # ---- IP 归属地 ----
       # 1 = 在界面上显示每个 IP 的省市与运营商
       GEO_ENABLED: "1"
-      # 1 = 离线库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB）
+      # 1 = 兜底库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB）
       GEO_AUTO_DOWNLOAD: "1"
       # 1 = 启用 zxipv6wry：IPv6 归属地（国别 + 国内省市）
       GEO_ZXIPV6: "1"
       # 1 = 两个库都没收录的公网 IP 走在线补查；介意 IP 外发可设 0
       GEO_ONLINE: "1"
-      # 指定库路径，一般不用填；留空自动查找 /data、/opt/geo
+      # IPv4 主库（自备库，优先使用）：留空自动加载数据目录下的 ip2region.xdb，
+      # 也就是把 ip2region.xdb 放进下面 volumes 映射的目录即可，无需改这里
       GEO_DB_PATH: ""
+      # IPv4 兜底库：主库没收录的 IP 才查它；留空用镜像内置的 ip2region_v4.xdb
+      GEO_FALLBACK_DB_PATH: ""
+      # IPv6 库（zxipv6wry.db），留空自动查找 /data、/opt/geo
       GEO_ZXIPV6_PATH: ""
 
     volumes:
       # ★★★ 这一行就是需要修改的地方：冒号左边换成你的目录，右边保持 /data ★★★
       - /volume1/docker/monitor/data:/data
+      # 自备 IPv4 库：把 ip2region.xdb 放进上面这个目录，重启容器即自动优先使用，
+      # 主库查不到的 IP 再回落到镜像内置的 ip2region_v4.xdb，无需改任何环境变量
       # 若已在 NAS 上配置 iptables 日志，取消下一行注释
       # - /var/log/iptables.log:/var/log/iptables.log:ro
 

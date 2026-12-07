@@ -46,11 +46,28 @@ class Service:
         if backfilled:
             log.info("已从分钟序列回填日汇总：%d 行", backfilled)
         self.geo.start()
+        self._invalidate_geo_cache()
         self.sniffer.start()
         self.logwatch.start()
         self._spawn(self._flush_loop, "flusher")
         self._spawn(self._maint_loop, "maintainer")
         log.info("monitoring interfaces: %s", ", ".join(self.ifaces) or "(none)")
+
+    def _invalidate_geo_cache(self) -> None:
+        """离线库换了（新增自备主库 / 库文件更新）时，清掉旧的离线解析结果。"""
+        try:
+            sig = self.geo.signature()
+            if not sig:
+                return
+            old = self.store.get_meta("geo_signature")
+            if old == sig:
+                return
+            removed = self.store.clear_geo(("xdb",)) if old else 0
+            self.store.set_meta("geo_signature", sig)
+            if removed:
+                log.info("离线归属地库已变化，清理旧缓存 %d 条", removed)
+        except Exception as exc:
+            log.debug("geo cache invalidate failed: %s", exc)
 
     def _prime_history(self) -> None:
         now = time.time()

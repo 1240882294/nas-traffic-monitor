@@ -644,6 +644,30 @@ class Store:
             )
             self.conn.commit()
 
+    def clear_geo(self, sources=("xdb",)) -> int:
+        """清掉由离线库产生的缓存（换库 / 库更新后调用），返回删除条数。"""
+        sources = [s for s in sources if s]
+        if not sources:
+            return 0
+        marks = ",".join("?" * len(sources))
+        with self.lock:
+            cur = self.conn.execute(f"DELETE FROM geo WHERE source IN ({marks})", sources)
+            self.conn.commit()
+        return cur.rowcount or 0
+
+    # ------------------------------------------------------------------ 元数据
+    def get_meta(self, key: str, default: str = "") -> str:
+        with self.lock:
+            row = self.conn.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+        return row["v"] if row else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO meta (k, v) VALUES (?,?) "
+                "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (key, value))
+            self.conn.commit()
+
     # ------------------------------------------------------------------ 维护
     def backfill_daily(self) -> int:
         """从分钟序列回填日汇总：升级到 1.4 后首次启动、或 daily 表为空时执行。"""

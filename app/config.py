@@ -86,9 +86,11 @@ IPTABLES_LOG = _env("IPTABLES_LOG", "/var/log/iptables.log")
 # ---- IP 归属地 ------------------------------------------------------------
 # 总开关；关闭后界面不再显示归属地，也不再产生任何查询
 GEO_ENABLED = _env_bool("GEO_ENABLED", True)
-# 指定 ip2region xdb 文件（或所在目录）；留空则自动在 /data、/opt/geo 下查找
+# 指定 IPv4 主库 xdb 文件（或所在目录），优先使用；留空则自动找 /data、/opt/geo 下的 ip2region.xdb
 GEO_DB_PATH = _env("GEO_DB_PATH", "")
-# 找不到离线库时自动下载（约 11 MB，写入数据库同目录，只需一次）
+# 指定 IPv4 兜底库（主库没收录时使用）；留空用镜像内置 / 自动下载的 ip2region_v4.xdb
+GEO_FALLBACK_DB_PATH = _env("GEO_FALLBACK_DB_PATH", "")
+# 兜底库缺失时自动下载（约 11 MB，写入数据目录，只需一次）
 GEO_AUTO_DOWNLOAD = _env_bool("GEO_AUTO_DOWNLOAD", True)
 
 # zxipv6wry（ZX IPv6 库，约 2.6 MB，覆盖全球 IPv6 国别与国内省市）

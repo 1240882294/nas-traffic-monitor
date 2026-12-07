@@ -333,7 +333,7 @@ def test_migrate():
 def test_geo():
     print("\n[10] IP 归属地")
     from app.geoip import (GeoResolver, db_candidates, format_region,
-                           format_zxipv6, zx_candidates)
+                           format_zxipv6, primary_candidates, zx_candidates)
 
     cn = format_region("114.114.114.114", "中国|江苏省|南京市|南京新锋信息|CN")
     check("国内标签去掉行政后缀", cn["label"] == "江苏 南京 · 南京新锋信息", cn["label"])
@@ -360,7 +360,42 @@ def test_geo():
         check(f"{ip} 判定为{want}", item["kind"] == "private" and item["label"] == want,
               f"{item['kind']}/{item['label']}")
 
-    db = next((p for p in db_candidates() if os.path.isfile(p)), "")
+    # 主库 / 兜底库的查询顺序（用桩对象，不依赖真实库文件）
+    class _StubXdb:
+        def __init__(self, region, layout="v3"):
+            self.region, self.layout = region, layout
+            self.version, self.ip_version, self.size, self.created_at = 3, 4, 1, 0
+
+        def search(self, ip):
+            return self.region
+
+        def close(self):
+            pass
+
+    order = GeoResolver()
+    order._primary = _StubXdb("中国|江苏省|南京市|主库运营商|CN")
+    order._primary_path = "/tmp/primary.xdb"
+    order._db = _StubXdb("中国|浙江省|杭州市|兜底运营商|CN")
+    order._db_path = "/tmp/fallback.xdb"
+    item = order._offline_lookup("223.5.5.5")
+    check("主库命中时优先用主库", item["label"] == "江苏 南京 · 主库运营商", str(item))
+    order._primary.region = None
+    item = order._offline_lookup("223.5.5.5")
+    check("主库没收录时回落到兜底库", item["label"] == "浙江 杭州 · 兜底运营商", str(item))
+    order._db.region = None
+    check("两个库都没收录时返回空", order._offline_lookup("223.5.5.5") is None, "")
+    order._primary.region = "0|0|0|0|0"
+    order._db.region = "中国|浙江省|杭州市|兜底运营商|CN"
+    item = order._offline_lookup("223.5.5.5")
+    check("主库返回空记录时也回落", bool(item) and item["label"].startswith("浙江 杭州"), str(item))
+
+    prim = primary_candidates()
+    check("主库候选优先找 ip2region.xdb", prim[0].endswith("/ip2region.xdb"), prim[0])
+    check("主库候选不含兜底库文件名", all(not p.endswith("ip2region_v4.xdb") for p in prim), str(prim))
+    check("兜底库候选不含主库文件名", all(not p.endswith("/ip2region.xdb") for p in db_candidates()),
+          str(db_candidates()))
+
+    db = next((p for p in primary_candidates() + db_candidates() if os.path.isfile(p)), "")
     if not db:
         print("  · 跳过离线库查询（未找到 xdb，可用 scripts/fetch_geoip.py 下载）")
         return

@@ -1,17 +1,22 @@
 """IP 归属地解析。
 
 数据源（与 Lucky「IP 地址库」模块中的同名库一致）：
-1. ip2region_v4.xdb —— IPv4，国内省市中文名与运营商最完整；
-2. zxipv6wry.db —— IPv6，ZX 公网 IPv6 库，国家/地区 + 国内省市 + 运营商；
-3. 两个库都未收录时，可选在线补查（默认开启，可关）。
+1. ip2region.xdb —— IPv4 **主库**，用户自备的离线库，优先使用；
+2. ip2region_v4.xdb —— IPv4 **兜底库**，镜像内置 / 自动下载的官方库，
+   主库没收录的 IP 再查它；
+3. zxipv6wry.db —— IPv6，ZX 公网 IPv6 库，国家/地区 + 国内省市 + 运营商；
+4. 以上都没收录时，可选在线补查（默认开启，可关）。
 
 查询策略：
 - 内网 / 保留地址本地判定，不出网；
-- IPv4 走 ip2region，IPv6 走 zxipv6wry，各管一个协议版本；
-- 结果写入 SQLite 缓存并常驻内存，重启后无需重新查询。
+- IPv4 先查主库、查不到再查兜底库；IPv6 走 zxipv6wry；
+- 结果写入 SQLite 缓存并常驻内存，重启后无需重新查询；离线库文件变了
+  （换库 / 更新）会自动清掉由离线库产生的旧缓存，避免标签停在旧数据上。
 
-离线库查找顺序：GEO_DB_PATH / GEO_ZXIPV6_PATH → /data → /opt/geo，
-缺失时按 GEO_AUTO_DOWNLOAD 自动下载。
+离线库查找顺序：
+- 主库：GEO_DB_PATH → <数据目录>/ip2region.xdb → /opt/geo/ip2region.xdb
+- 兜底库：GEO_FALLBACK_DB_PATH → <数据目录>/ip2region_v4.xdb → /opt/geo/ip2region_v4.xdb
+缺失时按 GEO_AUTO_DOWNLOAD 自动下载兜底库。
 """
 from __future__ import annotations
 
@@ -38,9 +43,10 @@ VEC_SIZE = 8
 IDX_SIZE_V4 = 14   # 4(start) + 4(end) + 2(len) + 4(ptr)
 IDX_SIZE_V6 = 38   # 16 + 16 + 2 + 4
 
-DB_NAME_V4 = "ip2region_v4.xdb"
+DB_NAME_PRIMARY = "ip2region.xdb"    # 自备主库（优先）
+DB_NAME_V4 = "ip2region_v4.xdb"      # 官方兜底库（镜像内置 / 自动下载）
 DB_NAME_V6 = "ip2region_v6.xdb"
-DB_NAME_LEGACY = "ip2region.xdb"
+DB_NAME_LEGACY = DB_NAME_PRIMARY     # 兼容旧代码里的名字
 DB_NAME_ZXIPV6 = "zxipv6wry.db"
 
 # ip2region 下载镜像，按顺序尝试（国内优先走 jsDelivr / ghproxy）
@@ -441,31 +447,52 @@ class Zxipv6Reader:
             self._fh.close()
 
 
-# --------------------------------------------------------------- 离线库下载
-def db_candidates() -> list[str]:
-    """按优先级给出可能的离线库路径。"""
+# --------------------------------------------------------------- 离线库路径
+def _dedupe(paths: list[str]) -> list[str]:
+    seen, out = set(), []
+    for p in paths:
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _data_dir() -> str:
+    return os.path.dirname(os.path.abspath(cfg.DB_PATH)) or "/data"
+
+
+def _here() -> str:
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def primary_candidates() -> list[str]:
+    """IPv4 主库（自备库，优先使用）的候选路径。"""
     paths: list[str] = []
     custom = cfg.GEO_DB_PATH
     if custom:
-        if os.path.isdir(custom):
-            paths.extend([os.path.join(custom, DB_NAME_V4), os.path.join(custom, DB_NAME_LEGACY)])
-        else:
-            paths.append(custom)
-    data_dir = os.path.dirname(os.path.abspath(cfg.DB_PATH)) or "/data"
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        paths.append(os.path.join(custom, DB_NAME_PRIMARY) if os.path.isdir(custom) else custom)
+    data_dir, here = _data_dir(), _here()
+    paths.extend([
+        os.path.join(data_dir, DB_NAME_PRIMARY),
+        f"/opt/geo/{DB_NAME_PRIMARY}",
+        os.path.join(here, "data", DB_NAME_PRIMARY),
+    ])
+    return _dedupe(paths)
+
+
+def db_candidates() -> list[str]:
+    """IPv4 兜底库（主库没收录时使用）的候选路径。"""
+    paths: list[str] = []
+    custom = cfg.GEO_FALLBACK_DB_PATH
+    if custom:
+        paths.append(os.path.join(custom, DB_NAME_V4) if os.path.isdir(custom) else custom)
+    data_dir, here = _data_dir(), _here()
     paths.extend([
         os.path.join(data_dir, DB_NAME_V4),
         f"/opt/geo/{DB_NAME_V4}",
         os.path.join(here, "data", DB_NAME_V4),
-        os.path.join(data_dir, DB_NAME_LEGACY),
-        f"/opt/geo/{DB_NAME_LEGACY}",
     ])
-    seen, out = set(), []
-    for p in paths:
-        if p not in seen:
-            seen.add(p)
-            out.append(p)
-    return out
+    return _dedupe(paths)
 
 
 def download_db(dest: str, log_fn=log) -> str | None:
@@ -646,8 +673,10 @@ class GeoResolver:
         self._lock = threading.RLock()
         self._mem: OrderedDict[str, dict] = OrderedDict()
         self._neg: dict[str, float] = {}
-        self._db: XdbReader | None = None
+        self._primary: XdbReader | None = None   # 自备主库，优先
+        self._db: XdbReader | None = None        # 官方兜底库
         self._zx: Zxipv6Reader | None = None
+        self._primary_path = ""
         self._db_path = ""
         self._zx_path = ""
         self._db_err = ""
@@ -703,22 +732,35 @@ class GeoResolver:
         finally:
             self._downloading = max(0, self._downloading - 1)
 
-    def _load_xdb(self, path: str) -> bool:
+    def _load_xdb(self, path: str, primary: bool = False) -> bool:
+        role = "主库" if primary else "兜底库"
         try:
             reader = XdbReader(path)
         except Exception as exc:
             self._db_err = f"{os.path.basename(path)}：{exc}"
-            log.warning("归属地库不可用 %s：%s", path, exc)
+            log.warning("%s不可用 %s：%s", role, path, exc)
             return False
-        old, self._db = self._db, reader
-        self._db_path = path
+        if reader.ip_version != 4:
+            reader.close()
+            self._db_err = f"{os.path.basename(path)}：不是 IPv4 库（IPv{reader.ip_version}）"
+            log.warning("%s不是 IPv4 库，已跳过：%s", role, path)
+            return False
+        # 同一个文件既当主库又当兜底没有意义，只保留主库那一份
+        other_path = self._db_path if primary else self._primary_path
+        if other_path and os.path.abspath(other_path) == os.path.abspath(path):
+            return True
+        if primary:
+            old, self._primary, self._primary_path = self._primary, reader, path
+        else:
+            old, self._db, self._db_path = self._db, reader, path
         if old is not None:
             try:
                 old.close()
             except Exception:
                 pass
-        log.info("ip2region 已加载：%s（v%d, IPv%d, %.1f MB）",
-                 path, reader.version, reader.ip_version, reader.size / 1048576)
+        created = time.strftime("%Y-%m-%d", time.localtime(reader.created_at)) if reader.created_at else ""
+        log.info("ip2region %s 已加载：%s（v%d, %s, %.1f MB）",
+                 role, path, reader.version, created or "日期未知", reader.size / 1048576)
         return True
 
     def _load_zx(self, path: str) -> bool:
@@ -745,22 +787,19 @@ class GeoResolver:
         return True
 
     def _load_db(self) -> bool:
-        ok = False
+        if self._primary is None:
+            for path in primary_candidates():
+                if os.path.isfile(path) and self._load_xdb(path, primary=True):
+                    break
         if self._db is None:
             for path in db_candidates():
                 if os.path.isfile(path) and self._load_xdb(path):
-                    ok = True
                     break
-        else:
-            ok = True
         if self._zx is None and cfg.GEO_ZXIPV6:
             for path in zx_candidates():
                 if os.path.isfile(path) and self._load_zx(path):
-                    ok = True
                     break
-        else:
-            ok = ok or self._zx is not None
-        return ok
+        return self._primary is not None or self._db is not None or self._zx is not None
 
     def stop(self) -> None:
         for _ in self._workers:
@@ -768,7 +807,7 @@ class GeoResolver:
                 self._queue.put_nowait("")
             except queue.Full:
                 pass
-        for reader in (self._db, self._zx):
+        for reader in (self._primary, self._db, self._zx):
             if reader:
                 try:
                     reader.close()
@@ -848,10 +887,13 @@ class GeoResolver:
                         return got
             return None
 
-        if self._db is not None:
-            region = self._db.search(probe)
+        # IPv4：先查自备主库，没收录再查官方兜底库
+        for reader in (self._primary, self._db):
+            if reader is None:
+                continue
+            region = reader.search(probe)
             if region:
-                got = format_region(ip, region, self._db.layout)
+                got = format_region(ip, region, reader.layout)
                 if got["label"]:
                     return got
         return None
@@ -922,35 +964,64 @@ class GeoResolver:
                         pass
 
     # ---------------------------------------------------------------- 状态
+    def signature(self) -> str:
+        """离线库指纹（文件名 + 大小 + 修改时间），用于判断是否需要清理旧缓存。"""
+        bits: list[str] = []
+        for path, reader in ((self._primary_path, self._primary), (self._db_path, self._db)):
+            if reader is None or not path:
+                continue
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            bits.append(f"{os.path.basename(path)}:{st.st_size}:{int(st.st_mtime)}")
+        return "|".join(bits)
+
+    def paths(self) -> dict[str, str]:
+        return {"primary": self._primary_path, "fallback": self._db_path, "zxipv6": self._zx_path}
+
     def status(self) -> dict:
         sources: list[dict] = []
         created = ""
         total = 0
         parts: list[str] = []
+
+        def add(name: str, role: str, path: str, reader) -> None:
+            nonlocal created, total
+            r_created = ""
+            if reader.created_at:
+                r_created = time.strftime("%Y-%m-%d", time.localtime(reader.created_at))
+                created = max(created, r_created)
+            total += reader.size
+            item = {"name": name, "role": role, "path": path,
+                    "size": reader.size, "created": r_created}
+            if role:
+                word = {"primary": "自备库，优先", "fallback": "官方库，兜底"}.get(role, "")
+                item["note"] = f"{word} · xdb v{getattr(reader, 'version', '?')}" if word else ""
+            sources.append(item)
+
+        v4_roles: list[str] = []
+        primary_created = ""
+        if self._primary is not None:
+            add("ip2region", "primary", self._primary_path, self._primary)
+            primary_created = sources[-1]["created"]
+            v4_roles.append("主库")
         if self._db is not None:
-            d_created = ""
-            if self._db.created_at:
-                d_created = time.strftime("%Y-%m-%d", time.localtime(self._db.created_at))
-                created = max(created, d_created)
-            total += self._db.size
-            parts.append(f"ip2region v{self._db.version}")
-            sources.append({"name": "ip2region", "path": self._db_path,
-                            "size": self._db.size, "created": d_created})
+            add("ip2region", "fallback", self._db_path, self._db)
+            v4_roles.append("兜底")
+        if v4_roles:
+            parts.append(f"ip2region {'+'.join(v4_roles)}")
         if self._zx is not None:
-            z_created = ""
-            if self._zx.created_at:
-                z_created = time.strftime("%Y-%m-%d", time.localtime(self._zx.created_at))
-                created = max(created, z_created)
-            total += self._zx.size
+            add("zxipv6", "", self._zx_path, self._zx)
             parts.append("ZX IPv6")
-            sources.append({"name": "zxipv6", "path": self._zx_path,
-                            "size": self._zx.size, "created": z_created})
         return {
             "enabled": self.enabled,
             "ready": bool(sources),
             "db": " + ".join(parts),
-            "path": self._db_path or self._zx_path,
-            "created": created,
+            "primary": self._primary_path,
+            "fallback": self._db_path,
+            "path": self._primary_path or self._db_path or self._zx_path,
+            "created": primary_created or created,
             "size": total,
             "sources": sources,
             "online": bool(cfg.GEO_ONLINE),

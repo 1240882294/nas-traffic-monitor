@@ -40,8 +40,12 @@ services:
       IPTABLES_LOG: /var/log/iptables.log
       # IP 归属地：镜像已内置 ip2region（IPv4）+ zxipv6wry（IPv6），无需联网
       GEO_ENABLED: ${GEO_ENABLED:-1}
-      # 离线库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB，仅一次）
+      # 兜底库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB，仅一次）
       GEO_AUTO_DOWNLOAD: ${GEO_AUTO_DOWNLOAD:-1}
+      # IPv4 主库（自备库，优先使用）：留空自动加载数据目录下的 ip2region.xdb
+      GEO_DB_PATH: ${GEO_DB_PATH:-}
+      # IPv4 兜底库：主库没收录时才用它，留空用镜像内置的 ip2region_v4.xdb
+      GEO_FALLBACK_DB_PATH: ${GEO_FALLBACK_DB_PATH:-}
       # zxipv6wry 负责 IPv6；不需要可设 0
       GEO_ZXIPV6: ${GEO_ZXIPV6:-1}
       # 离线库未收录的公网 IP 是否在线补查；介意隐私可设为 0
@@ -50,6 +54,9 @@ services:
     volumes:
       # 数据目录，群晖可改成 /volume1/docker/nas-traffic-monitor/data
       - ${DATA_DIR:-./data}:/data
+      # 自备 IPv4 库：把 ip2region.xdb 放进上面的数据目录即可自动优先加载；
+      # 想放别处就取消下一行注释，并把 GEO_DB_PATH 设成 /data/ip2region.xdb
+      # - ./ip2region.xdb:/data/ip2region.xdb:ro
       # 若已配置 iptables 日志，取消下一行注释
       # - /var/log/iptables.log:/var/log/iptables.log:ro
 
