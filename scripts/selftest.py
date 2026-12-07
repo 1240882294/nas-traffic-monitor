@@ -332,8 +332,8 @@ def test_migrate():
 
 def test_geo():
     print("\n[10] IP 归属地")
-    from app.geoip import (GeoResolver, db_candidates, format_region,
-                           format_zxipv6, primary_candidates, zx_candidates)
+    from app.geoip import (GeoResolver, format_region, format_zxipv6,
+                           legacy_v4_files, v4_candidates, zx_candidates)
 
     cn = format_region("114.114.114.114", "中国|江苏省|南京市|南京新锋信息|CN")
     check("国内标签去掉行政后缀", cn["label"] == "江苏 南京 · 南京新锋信息", cn["label"])
@@ -360,7 +360,7 @@ def test_geo():
         check(f"{ip} 判定为{want}", item["kind"] == "private" and item["label"] == want,
               f"{item['kind']}/{item['label']}")
 
-    # 主库 / 兜底库的查询顺序（用桩对象，不依赖真实库文件）
+    # IPv4 只认一个库（用桩对象，不依赖真实库文件）
     class _StubXdb:
         def __init__(self, region, layout="v3"):
             self.region, self.layout = region, layout
@@ -373,31 +373,40 @@ def test_geo():
             pass
 
     order = GeoResolver()
-    order._primary = _StubXdb("中国|江苏省|南京市|主库运营商|CN")
-    order._primary_path = "/tmp/primary.xdb"
-    order._db = _StubXdb("中国|浙江省|杭州市|兜底运营商|CN")
-    order._db_path = "/tmp/fallback.xdb"
+    order._db = _StubXdb("中国|江苏省|南京市|自备库运营商|CN")
+    order._db_path = "/tmp/ip2region.xdb"
     item = order._offline_lookup("223.5.5.5")
-    check("主库命中时优先用主库", item["label"] == "江苏 南京 · 主库运营商", str(item))
-    order._primary.region = None
-    item = order._offline_lookup("223.5.5.5")
-    check("主库没收录时回落到兜底库", item["label"] == "浙江 杭州 · 兜底运营商", str(item))
+    check("IPv4 库可解析公网 IP", item["label"] == "江苏 南京 · 自备库运营商", str(item))
+    order._db.region = "0|0|0|0|0"
+    check("库返回空记录时视为未收录", order._offline_lookup("223.5.5.5") is None, "")
     order._db.region = None
-    check("两个库都没收录时返回空", order._offline_lookup("223.5.5.5") is None, "")
-    order._primary.region = "0|0|0|0|0"
-    order._db.region = "中国|浙江省|杭州市|兜底运营商|CN"
-    item = order._offline_lookup("223.5.5.5")
-    check("主库返回空记录时也回落", bool(item) and item["label"].startswith("浙江 杭州"), str(item))
+    check("库没收录时返回空，交给在线补查", order._offline_lookup("223.5.5.5") is None, "")
 
-    prim = primary_candidates()
-    check("主库候选优先找 ip2region.xdb", prim[0].endswith("/ip2region.xdb"), prim[0])
-    check("主库候选不含兜底库文件名", all(not p.endswith("ip2region_v4.xdb") for p in prim), str(prim))
-    check("兜底库候选不含主库文件名", all(not p.endswith("/ip2region.xdb") for p in db_candidates()),
-          str(db_candidates()))
+    cand = v4_candidates()
+    check("IPv4 候选优先找 ip2region.xdb", cand[0].endswith("/ip2region.xdb"), cand[0])
+    check("IPv4 候选不再包含 ip2region_v4.xdb",
+          all(not p.endswith("ip2region_v4.xdb") for p in cand), str(cand))
+    check("旧库残留只用于提示清理", any(p.endswith("ip2region_v4.xdb") for p in legacy_v4_files()),
+          str(legacy_v4_files()))
 
-    db = next((p for p in primary_candidates() + db_candidates() if os.path.isfile(p)), "")
+    # 缓存清理：全量 vs 只清离线来源
+    import tempfile as _tf
+    from app.storage import Store as _Store
+    st = _Store(os.path.join(_tf.mkdtemp(), "geo.db"))
+    st.put_geo([
+        {"ip": "1.1.1.1", "label": "A", "kind": "public", "source": "xdb"},
+        {"ip": "1.1.1.2", "label": "B", "kind": "public", "source": "online"},
+        {"ip": "192.168.1.2", "label": "局域网", "kind": "private", "source": "local"},
+    ])
+    check("按来源清理只删离线结果", st.clear_geo(("xdb",)) == 1
+          and len(st.get_geo(["1.1.1.1", "1.1.1.2", "192.168.1.2"])) == 2, "")
+    check("全量清理删掉所有归属地缓存", st.clear_geo() == 2
+          and st.get_geo(["1.1.1.2", "192.168.1.2"]) == {}, "")
+    st.close()
+
+    db = next((p for p in v4_candidates() if os.path.isfile(p)), "")
     if not db:
-        print("  · 跳过离线库查询（未找到 xdb，可用 scripts/fetch_geoip.py 下载）")
+        print("  · 跳过离线库查询（未找到 ip2region.xdb，把它放进数据目录后重跑）")
         return
     r.start()
     item = r.lookup("223.5.5.5")

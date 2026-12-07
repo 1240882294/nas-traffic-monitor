@@ -53,19 +53,31 @@ class Service:
         self._spawn(self._maint_loop, "maintainer")
         log.info("monitoring interfaces: %s", ", ".join(self.ifaces) or "(none)")
 
+    # 归属地缓存版本：1.4.4 起 IPv4 只保留自备库，升级时把旧缓存全部清一遍
+    GEO_CACHE_REV = "4"
+
     def _invalidate_geo_cache(self) -> None:
-        """离线库换了（新增自备主库 / 库文件更新）时，清掉旧的离线解析结果。"""
+        """库变了（换库 / 更新 / 升级到单库）时清掉旧的归属地缓存。"""
         try:
             sig = self.geo.signature()
-            if not sig:
+            rev = self.GEO_CACHE_REV
+            old_rev = self.store.get_meta("geo_cache_rev")
+            old_sig = self.store.get_meta("geo_signature")
+            if old_rev != rev:
+                # 首次运行或换了取值规则：全量清理一次，之后再按文件指纹增量判断
+                removed = self.store.clear_geo()
+                self.store.set_meta("geo_cache_rev", rev)
+                if sig:
+                    self.store.set_meta("geo_signature", sig)
+                if removed:
+                    log.info("归属地缓存已重置（规则升级），清理 %d 条", removed)
                 return
-            old = self.store.get_meta("geo_signature")
-            if old == sig:
+            if not sig or old_sig == sig:
                 return
-            removed = self.store.clear_geo(("xdb",)) if old else 0
+            removed = self.store.clear_geo(("xdb",)) if old_sig else 0
             self.store.set_meta("geo_signature", sig)
             if removed:
-                log.info("离线归属地库已变化，清理旧缓存 %d 条", removed)
+                log.info("归属地库已变化，清理旧缓存 %d 条", removed)
         except Exception as exc:
             log.debug("geo cache invalidate failed: %s", exc)
 

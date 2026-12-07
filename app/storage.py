@@ -644,14 +644,15 @@ class Store:
             )
             self.conn.commit()
 
-    def clear_geo(self, sources=("xdb",)) -> int:
-        """清掉由离线库产生的缓存（换库 / 库更新后调用），返回删除条数。"""
-        sources = [s for s in sources if s]
-        if not sources:
-            return 0
-        marks = ",".join("?" * len(sources))
+    def clear_geo(self, sources=None) -> int:
+        """清归属地缓存，返回删除条数；sources 为空表示全部清空。"""
+        sources = [s for s in (sources or []) if s]
         with self.lock:
-            cur = self.conn.execute(f"DELETE FROM geo WHERE source IN ({marks})", sources)
+            if sources:
+                marks = ",".join("?" * len(sources))
+                cur = self.conn.execute(f"DELETE FROM geo WHERE source IN ({marks})", sources)
+            else:
+                cur = self.conn.execute("DELETE FROM geo")
             self.conn.commit()
         return cur.rowcount or 0
 

@@ -30,7 +30,7 @@
 | 流量统计 | 按 IP 包总长度（L3 字节）累计；入站 = 进入 NAS，出站 = 离开 NAS，与连接方向无关 |
 | 协议识别 | TCP / UDP / ICMP（含 IPv6、VLAN 标签、分片首包处理） |
 | 服务识别 | 内置 100+ 常见端口（SMB、NFS、DSM 5001、Plex、SSH、RDP…） |
-| IP 归属地 | IPv4 支持**主库 + 兜底库**两段式：优先用你自己放的 `ip2region.xdb`，没收录的 IP 再回落到镜像内置的官方库；IPv6 走 zxipv6wry。解析到**省 / 市 / 运营商**，内网地址自动标注「局域网」，默认不发任何请求 |
+| IP 归属地 | IPv4 只用你自备的 `ip2region.xdb`（镜像不内置、不联网下载，放一份完整的离线库即可），IPv6 走 zxipv6wry。解析到**省 / 市 / 运营商**，内网地址自动标注「局域网」，默认不发任何请求 |
 | 连接状态 | `SYN-ACK` → 已建立；`RST` → 被拒绝；只有 `SYN` 且超时无任何回应 → **被拦截**；UDP 单向无回包 → 无响应 |
 | 持久化 | SQLite（WAL 模式），连接明细 + 分钟级流量序列 + 拦截记录 |
 
@@ -172,16 +172,14 @@ services:
       # ---- IP 归属地 ----
       # 1 = 在界面上显示每个 IP 的省市与运营商
       GEO_ENABLED: "1"
-      # 1 = 兜底库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB）
+      # 1 = IPv6 库缺失时自动下载（zxipv6wry 2.6 MB）；IPv4 库不下载
       GEO_AUTO_DOWNLOAD: "1"
       # 1 = 启用 zxipv6wry：IPv6 归属地（国别 + 国内省市）
       GEO_ZXIPV6: "1"
       # 1 = 所有离线库都没收录的公网 IP 走在线补查；介意 IP 外发可设 0
       GEO_ONLINE: "1"
-      # IPv4 主库（自备库，优先）：留空自动加载数据目录下的 ip2region.xdb
+      # IPv4 库（ip2region.xdb，自备）：留空自动加载数据目录下的文件
       GEO_DB_PATH: ""
-      # IPv4 兜底库：主库没收录时才查，留空用镜像内置的 ip2region_v4.xdb
-      GEO_FALLBACK_DB_PATH: ""
       # IPv6 库路径，一般不用填；留空自动查找 /data、/opt/geo
       GEO_ZXIPV6_PATH: ""
 
@@ -269,7 +267,7 @@ ghcr.io/<你的用户名>/nas-traffic-monitor:latest
 | --- | --- |
 | 触发 | 推送 `main`、打 `v*` 标签、或手动 `Run workflow` |
 | 架构 | `linux/amd64` + `linux/arm64`（群晖/威联通 ARM 机型可直接用） |
-| 标签 | 推 `main` 时打 `latest` 与 `sha-xxxxxxx`；打 `v1.4.3` 这类 git tag 时才额外生成 `1.4.3`、`1.4` |
+| 标签 | 推 `main` 时打 `latest` 与 `sha-xxxxxxx`；打 `v1.4.4` 这类 git tag 时才额外生成 `1.4.4`、`1.4` |
 | 认证 | 用内置 `GITHUB_TOKEN` 登录 GHCR，不需要配任何 Secret |
 | 缓存 | `type=gha`，二次构建通常 1 分钟内 |
 
@@ -355,12 +353,11 @@ echo <你的GitHub个人访问令牌> | docker login ghcr.io -u <你的用户名
 
 ### 归属地是怎么来的
 
-IPv4 走**两段式**：先查你自备的主库，没收录的 IP 再查镜像内置的官方库；IPv6 仍由 `zxipv6wry` 负责。
+IPv4 只认**一个**库：你自备的 `ip2region.xdb`。镜像不再内置 IPv4 库，也不会联网下载；IPv6 仍由 `zxipv6wry` 负责。
 
 | 库 | 体积 | 负责 | 说明 |
 | --- | --- | --- | --- |
-| **ip2region.xdb**（主库） | 视文件而定 | IPv4 | 你自己放进 `data` 目录的库，**最先查**；没有这个文件就自动跳过 |
-| **ip2region_v4.xdb**（兜底库） | 11 MB | IPv4 | 镜像内置的官方库，主库没收录时才用 |
+| **ip2region.xdb** | 约 10 MB | IPv4 | 自备离线库，放进 `data` 目录即被加载；缺失时 IPv4 只走在线补查 |
 | **zxipv6wry.db** | 2.6 MB | IPv6 | ZX 公网 IPv6 库，国别 + 国内省市 + 运营商 |
 
 查询顺序：
@@ -368,23 +365,23 @@ IPv4 走**两段式**：先查你自备的主库，没收录的 IP 再查镜像�
 | 场景 | 行为 |
 | --- | --- |
 | 内网 / 回环 / 链路本地 / 100.64 / 文档测试段 | 本地判定，显示「局域网」「本机」「文档地址」等，**不查询、不出网** |
-| IPv4 公网 | 先主库、再兜底库：省 / 市 / 运营商，如 `浙江 杭州 · 阿里` |
+| IPv4 公网 | 查 `ip2region.xdb`：省 / 市 / 运营商，如 `浙江 杭州 · 阿里云` |
 | IPv6 公网 | zxipv6wry：国别 / 省市 / 运营商，如 `中国 · 中国联通169骨干网`、`德国 Frankfurt Am Main · Google Inc 服务器网段` |
 | IPv4-mapped IPv6（`::ffff:1.2.3.4`） | 自动按 IPv4 查询，不会误判成保留地址 |
-| 所有离线库都没收录 | `GEO_ONLINE=1` 时先批量调 ip-api.com（一次 100 个），不通再逐个走 HTTPS 的 ipwho.is |
+| 库没收录 | `GEO_ONLINE=1` 时先批量调 ip-api.com（一次 100 个），不通再逐个走 HTTPS 的 ipwho.is |
 | 已查过的 IP | 写入 SQLite `geo` 表 + 内存缓存，重启不重查 |
 
-#### 换成自己的 IPv4 库
+#### 放置 / 更换 IPv4 库
 
-不想用镜像内置的库，或者有一份更准的 `ip2region.xdb`，按三步换掉：
-
-1. 把 `ip2region.xdb` 放进 compose 里映射到 `/data` 的那个目录（就是数据库文件所在的目录）；
+1. 把 `ip2region.xdb` 放进 compose 里映射到 `/data` 的那个目录（就是 `traffic.db` 所在的目录）；
 2. `docker restart nas-traffic-monitor`；
-3. 看板「采集状态 → IP 归属地库」应显示 `ip2region 主库+兜底`，鼠标悬停能看到两个文件的路径、大小与数据日期。
+3. 看板「采集状态 → IP 归属地库」应显示 `ip2region · 10.0 MB`，鼠标悬停可看到路径、版本与数据日期。
 
-不用改任何环境变量——启动时自动按 `<数据目录>/ip2region.xdb` 找主库。文件放在别处时，再把 `GEO_DB_PATH` 指过去（填文件或目录都行）；主库查不到的地址照旧回落到兜底库，不会出现「换库后反而不如原来全」的情况。
+不用改任何环境变量——启动时自动按 `<数据目录>/ip2region.xdb` 找库。文件放在别处时，再把 `GEO_DB_PATH` 指过去（填文件或目录都行）。文件名必须是 `ip2region.xdb`，改了名字要同步改 `GEO_DB_PATH`。
 
-换库或更新库后，由离线库产生的旧缓存会自动清掉（在线补查结果与内网标签保留），界面上的归属地立刻按新库重算。主库和兜底库指向同一个文件时只加载一份。
+换库或更新库后，旧的归属地缓存会自动清掉，界面上的标签立刻按新库重算；从 1.4.3 及更早升级上来时也会全量清一次，不会残留旧库的解析结果。
+
+> 早期版本会在镜像里预置、或自动下载 `ip2region_v4.xdb`。1.4.4 起不再使用它，代码也不会加载；`data` 目录里如果还留着这个文件，可以删掉腾出 11 MB：`rm -f ./data/ip2region_v4.xdb`。
 
 说明两点：
 
@@ -394,12 +391,12 @@ IPv4 走**两段式**：先查你自备的主库，没收录的 IP 再查镜像�
 **怎么更新地址库**（建议隔几个月更一次）：
 
 ```bash
-docker exec -it nas-traffic-monitor python scripts/fetch_geoip.py --dir /data --all --force
+docker exec -it nas-traffic-monitor python scripts/fetch_geoip.py --dir /data --force
 docker restart nas-traffic-monitor
 ```
 
-- `--all` 同时更新两个库；`--lib ip2region` 只更新 IPv4 库，`--lib zxipv6` 只更新 IPv6 库；
-- 下载慢时，先在有网的电脑上跑 `python3 scripts/fetch_geoip.py --dir ./data --all`，把 `ip2region_v4.xdb` 与 `zxipv6wry.db` 丢进挂载的 `data` 目录再重启——容器优先加载 `/data`，镜像里的旧库不会覆盖它。
+- 这条命令只更新 **IPv6** 库（zxipv6wry 2.6 MB）；IPv4 库由你自己维护，直接下载新的 `ip2region.xdb` 覆盖即可；
+- 下载慢时，先在有网的电脑上下载 `zxipv6wry.db`，丢进挂载的 `data` 目录再重启——容器优先加载 `/data`。
 
 **清理旧版残留**：v1.2 曾在 `data` 目录下载过 `GeoLite2-City.mmdb`（约 50 MB），新版已不再使用，可以直接删除：
 
@@ -407,7 +404,7 @@ docker restart nas-traffic-monitor
 rm -f ./data/GeoLite2-City.mmdb
 ```
 
-**国内下载慢**：给 `GEO_IP2REGION_URL` / `GEO_ZXIPV6_URL` 指定可达的镜像地址即可，格式就是直链。
+**IPv6 库下载慢**：给 `GEO_ZXIPV6_URL` 指定可达的镜像地址即可，格式就是直链。
 
 ## 四、环境变量
 
@@ -436,15 +433,13 @@ rm -f ./data/GeoLite2-City.mmdb
 | `SUMMARY_DAYS` | `90` | 日 / 月汇总保留天数，更早的自动覆盖 |
 | `IPTABLES_LOG` | `/var/log/iptables.log` | 可选的 iptables 日志文件 |
 | `GEO_ENABLED` | `1` | 是否显示 IP 归属地；`0` 关闭全部归属地查询 |
-| `GEO_AUTO_DOWNLOAD` | `1` | 兜底库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB，仅一次） |
+| `GEO_AUTO_DOWNLOAD` | `1` | IPv6 库缺失时自动下载（zxipv6wry 2.6 MB，仅一次）；IPv4 库从不下载 |
 | `GEO_ZXIPV6` | `1` | 是否启用 zxipv6wry（IPv6 归属地）；`0` 关闭后 IPv6 只走在线补查 |
 | `GEO_ZXIPV6_PATH` | 空 | 手动指定 zxipv6wry.db 文件或目录；留空自动查找 `/data`、`/opt/geo` |
 | `GEO_ZXIPV6_URL` | 空 | 自定义 zxipv6wry 下载直链（默认用内置镜像） |
-| `GEO_IP2REGION_URL` | 空 | 自定义 ip2region 下载直链（默认用内置镜像） |
 | `GEO_ONLINE` | `1` | 离线库未收录的公网 IP（含 IPv6）是否在线补查（ip-api / ipwho.is）；`0` = 完全离线 |
 | `GEO_ONLINE_TIMEOUT` | `3` | 在线补查超时（秒） |
-| `GEO_DB_PATH` | 空 | IPv4 **主库**路径（文件或目录）；留空自动加载 `<数据目录>/ip2region.xdb` |
-| `GEO_FALLBACK_DB_PATH` | 空 | IPv4 **兜底库**路径；留空用镜像内置的 `ip2region_v4.xdb` |
+| `GEO_DB_PATH` | 空 | IPv4 库路径（文件或目录）；留空自动加载 `<数据目录>/ip2region.xdb` |
 | `SEED_DEMO` | `0` | 首次启动写入演示数据 |
 | `TZ` | `Asia/Shanghai` | 时区，影响“今日流量”和表格时间 |
 
@@ -537,7 +532,7 @@ volumes:
 **归属地显示空白或「未知」？**
 1. 该 IP 是内网地址（已有「内网」标签，不再重复显示归属地）；
 2. 是 IPv6 而 `GEO_ZXIPV6=0`——设回 `1` 并下载 zxipv6wry.db 即可离线解析 IPv6；
-3. 离线库没下载成功：看「采集状态 → IP 归属地库」，或在有网的机器上 `python3 scripts/fetch_geoip.py --dir ./data --all` 后重启容器。
+3. `ip2region.xdb` 没放进数据目录：看「采集状态 → IP 归属地库」，把库文件放好后重启容器。
 
 **归属地会不会拖慢看板？**
 不会。离线查询是内存 mmap 二分，单次微秒级；结果写入 SQLite 并在内存缓存，同一个 IP 只查一次。在线补查在后台线程做，不阻塞页面刷新。

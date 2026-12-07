@@ -86,11 +86,9 @@ IPTABLES_LOG = _env("IPTABLES_LOG", "/var/log/iptables.log")
 # ---- IP 归属地 ------------------------------------------------------------
 # 总开关；关闭后界面不再显示归属地，也不再产生任何查询
 GEO_ENABLED = _env_bool("GEO_ENABLED", True)
-# 指定 IPv4 主库 xdb 文件（或所在目录），优先使用；留空则自动找 /data、/opt/geo 下的 ip2region.xdb
+# IPv4 归属地库（ip2region.xdb，用户自备）：指定文件或所在目录；留空自动找 /data、/opt/geo
 GEO_DB_PATH = _env("GEO_DB_PATH", "")
-# 指定 IPv4 兜底库（主库没收录时使用）；留空用镜像内置 / 自动下载的 ip2region_v4.xdb
-GEO_FALLBACK_DB_PATH = _env("GEO_FALLBACK_DB_PATH", "")
-# 兜底库缺失时自动下载（约 11 MB，写入数据目录，只需一次）
+# IPv6 库缺失时自动下载（约 2.6 MB，写入数据目录，只需一次）；IPv4 库不下载
 GEO_AUTO_DOWNLOAD = _env_bool("GEO_AUTO_DOWNLOAD", True)
 
 # zxipv6wry（ZX IPv6 库，约 2.6 MB，覆盖全球 IPv6 国别与国内省市）
@@ -99,8 +97,6 @@ GEO_ZXIPV6 = _env_bool("GEO_ZXIPV6", True)
 GEO_ZXIPV6_PATH = _env("GEO_ZXIPV6_PATH", "")
 # 自定义 zxipv6wry 下载地址（留空用内置镜像列表）
 GEO_ZXIPV6_URL = _env("GEO_ZXIPV6_URL", "")
-# 自定义 ip2region 下载地址（留空用内置镜像列表）
-GEO_IP2REGION_URL = _env("GEO_IP2REGION_URL", "")
 # 离线库未收录的公网 IP，是否调用在线接口补查（ip-api.com，批量 100 个/次）
 GEO_ONLINE = _env_bool("GEO_ONLINE", True)
 GEO_ONLINE_TIMEOUT = _env_float("GEO_ONLINE_TIMEOUT", 3.0)

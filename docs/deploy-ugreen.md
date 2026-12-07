@@ -80,12 +80,11 @@ services:
 
       # ---- IP 归属地（选项，默认即可）----
       GEO_ENABLED: "1"          # 1 = 显示 IP 所属省市与运营商
-      GEO_AUTO_DOWNLOAD: "1"    # 1 = 兜底库缺失时自动下载（ip2region 11 MB + zxipv6wry 2.6 MB）
+      GEO_AUTO_DOWNLOAD: "1"    # 1 = IPv6 库缺失时自动下载（zxipv6wry 2.6 MB）；IPv4 库不下载
       GEO_ZXIPV6: "1"           # 1 = 启用 zxipv6wry：IPv6 归属地（国别 + 国内省市）
       GEO_ONLINE: "1"           # 1 = 所有离线库都没收录时在线补查；0 = 完全离线
-      # 自备 IPv4 库：把 ip2region.xdb 放进下面 volumes 的目录即可，无需改这里
-      GEO_DB_PATH: ""           # 主库（优先），留空自动找 <数据目录>/ip2region.xdb
-      GEO_FALLBACK_DB_PATH: ""  # 兜底库，主库查不到时才用，留空用镜像内置库
+      # IPv4 库：把 ip2region.xdb 放进下面 volumes 的目录即可，无需改这里
+      GEO_DB_PATH: ""           # 留空自动找 <数据目录>/ip2region.xdb
 
     volumes:
       # ★★★ 只有这一行需要修改：左边换成你的目录，右边保持 /data ★★★
@@ -125,11 +124,10 @@ services:
 | `SUMMARY_DAYS` | 日/月汇总保留天数 | 默认 `"90"`，磁盘紧张可改 `"60"` |
 | `SEED_DEMO` | 是否灌入演示数据 | 正式使用必须是 `"0"` |
 | `GEO_ENABLED` | 是否显示 IP 归属地 | 默认 `"1"`；设为 `"0"` 彻底关闭 |
-| `GEO_AUTO_DOWNLOAD` | 离线库缺失时自动下载 | 默认 `"1"`；纯内网无法出网时设 `"0"`，改用离线放入 |
+| `GEO_AUTO_DOWNLOAD` | IPv6 库缺失时自动下载 | 默认 `"1"`；纯内网无法出网时设 `"0"`，改用离线放入 |
 | `GEO_ZXIPV6` | 是否启用 zxipv6wry | 默认 `"1"`；设 `"0"` 后 IPv6 只能靠在线补查 |
 | `GEO_ONLINE` | 所有离线库都没收录时在线补查 | 默认 `"1"`；介意 IP 外发设 `"0"`，极少数 IP 会显示为空 |
-| `GEO_DB_PATH` | IPv4 主库（自备库，优先） | 默认留空，自动加载数据目录下的 `ip2region.xdb` |
-| `GEO_FALLBACK_DB_PATH` | IPv4 兜底库 | 默认留空，用镜像内置的 `ip2region_v4.xdb` |
+| `GEO_DB_PATH` | IPv4 库（自备） | 默认留空，自动加载数据目录下的 `ip2region.xdb` |
 | `volumes` 左值 | **宿主机数据目录** | ★ 必须改成你自己的路径 |
 | `logging` | 限制容器日志体积 | 建议保留，防止写满系统盘 |
 
@@ -188,16 +186,22 @@ docker ps --filter name=nas-traffic-monitor
 
 IP 段每月都在变，建议隔几个月更新一次（在 NAS 的 SSH 里执行）：
 
+**IPv4 库**（`ip2region.xdb`，约 10 MB）由你自备：去 ip2region 项目或任意可信来源拿一份最新的 `ip2region.xdb`，拷进 `/volume1/docker/monitor/data`，重启容器即可。镜像不再内置、也不会联网下载它。
+
+**IPv6 库**（`zxipv6wry.db`，约 2.6 MB）可以一键更新：
+
 ```bash
-docker exec -it nas-traffic-monitor python scripts/fetch_geoip.py --dir /data --all --force
+docker exec -it nas-traffic-monitor python scripts/fetch_geoip.py --dir /data --force
 docker restart nas-traffic-monitor
 ```
 
-旧版遗留的 `GeoLite2-City.mmdb`（约 50 MB）已不再使用，可执行 `rm -f /volume1/docker/monitor/data/GeoLite2-City.mmdb` 删除。
+换库后旧的归属地缓存会自动清掉，界面立刻按新库重算；看板「采集状态 → IP 归属地库」应显示 `ip2region · 10.0 MB`，悬停可看路径、版本与数据日期。
 
-想换成自己的 IPv4 库：把 `ip2region.xdb` 拷进 `/volume1/docker/monitor/data`，重启容器即可——它会作为**主库优先查询**，主库没收录的 IP 再回落到镜像内置的官方库；看板「采集状态 → IP 归属地库」会显示 `ip2region 主库+兜底`，鼠标悬停可看两份库的路径与日期。
+旧版遗留的 `GeoLite2-City.mmdb`（约 50 MB）和 1.4.3 及更早自动下载的 `ip2region_v4.xdb`（约 11 MB）都已不再使用，可一并删除：
 
-`--all` 会同时更新 ip2region（11 MB，IPv4）和 zxipv6wry（2.6 MB，IPv6）；`--lib ip2region` / `--lib zxipv6` 只更新其中一个。下载慢时可先在有网的电脑上跑同一条命令（`--dir ./data`），再把两个文件丢进 `/volume1/docker/monitor/data`，重启容器即可——容器优先加载 `/data` 下的库。
+```bash
+rm -f /volume1/docker/monitor/data/GeoLite2-City.mmdb /volume1/docker/monitor/data/ip2region_v4.xdb
+```
 
 ## 六、常见问题
 

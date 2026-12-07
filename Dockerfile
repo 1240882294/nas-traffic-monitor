@@ -19,11 +19,10 @@ RUN pip install --no-cache-dir -i ${PIP_INDEX_URL} -r requirements.txt
 COPY app ./app
 COPY scripts ./scripts
 
-# 预置 IP 归属地离线库：
-#   ip2region_v4.xdb 约 11 MB，IPv4 国内省市 + 运营商
-#   zxipv6wry.db     约 2.6 MB，IPv6 国别 + 国内省市
+# 预置 IPv6 归属地离线库 zxipv6wry.db（约 2.6 MB，IPv6 国别 + 国内省市）。
+# IPv4 库（ip2region.xdb）不内置、不下载，由用户放进挂载的 /data 目录。
 # 下载失败不影响构建：容器启动后会在 /data 下自动重试，或改用在线补查。
-RUN python scripts/fetch_geoip.py --dir /opt/geo --all || echo "warn: 归属地离线库未预置，运行时将自动下载"
+RUN python scripts/fetch_geoip.py --dir /opt/geo || echo "warn: IPv6 归属地库未预置，运行时将自动下载"
 
 RUN mkdir -p /data
 
