@@ -382,16 +382,28 @@ class Store:
             result.append(d)
         return result
 
-    def query_blocked(self, since: float, limit: int = 100, query: str = "") -> list[dict]:
+    def query_blocked(self, since: float, limit: int = 100, query: str = "",
+                      proto: str = "all", order: str = "last") -> list[dict]:
+        """被拦截记录查询。q 同时匹配 IP、端口、服务名，端口按字符串匹配，
+        这样输入 "443" 能同时命中 443 和 4443 这类包含关系。"""
         where = ["ts >= ?"]
         args: list = [since]
         if query:
             like = f"%{query.strip()}%"
-            where.append("(src_ip LIKE ? OR dst_ip LIKE ? OR service LIKE ?)")
-            args.extend([like, like, like])
-        args.append(max(1, min(int(limit), 500)))
+            where.append("(src_ip LIKE ? OR dst_ip LIKE ? OR service LIKE ?"
+                         " OR CAST(src_port AS TEXT) LIKE ? OR CAST(dst_port AS TEXT) LIKE ?)")
+            args.extend([like] * 5)
+        if proto in ("tcp", "udp", "icmp"):
+            where.append("proto = ?")
+            args.append(proto)
+        order_sql = {
+            "hits": "hits DESC, ts DESC",
+            "port": "dst_port ASC, ts DESC",
+            "proto": "proto ASC, ts DESC",
+        }.get(order, "ts DESC")
+        args.append(max(1, min(int(limit), 1000)))
         sql = f"""SELECT * FROM blocked WHERE {' AND '.join(where)}
-                  ORDER BY ts DESC LIMIT ?"""
+                  ORDER BY {order_sql} LIMIT ?"""
         with self.lock:
             rows = self.conn.execute(sql, args).fetchall()
         return [dict(r) for r in rows]
@@ -470,22 +482,37 @@ class Store:
             out.append(d)
         return out
 
-    def top_blocked(self, since: float, limit: int = 8) -> list[dict]:
+    def top_blocked(self, since: float, limit: int = 8, per_ip: int = 4) -> list[dict]:
+        """被拦截来源排行。按 IP 汇总，同时带回该 IP 被尝试最多的前几个端口，
+        避免只显示「N 个端口」这种看不出重点的信息。"""
         with self.lock:
             rows = self.conn.execute(
                 """SELECT CASE WHEN direction='outbound' THEN COALESCE(dst_ip,'')
                                ELSE src_ip END AS ip,
-                          SUM(hits) AS hits, COUNT(DISTINCT dst_port) AS ports,
-                          MAX(ts) AS last_ts
-                   FROM blocked WHERE ts >= ? GROUP BY ip
-                   ORDER BY hits DESC LIMIT ?""", (since, limit)
+                          dst_port AS port, SUM(hits) AS hits, MAX(ts) AS last_ts
+                   FROM blocked WHERE ts >= ?
+                   GROUP BY ip, dst_port""", (since,)
             ).fetchall()
-        total = sum((r["hits"] or 0) for r in rows) or 1
-        out = []
+        buckets: dict[str, dict] = {}
         for row in rows:
-            d = dict(row)
-            d["share"] = round((d["hits"] or 0) / total * 100, 1)
-            out.append(d)
+            ip = row["ip"] or ""
+            item = buckets.setdefault(ip, {"ip": ip, "hits": 0, "last_ts": 0,
+                                           "port_counts": []})
+            item["hits"] += row["hits"] or 0
+            item["last_ts"] = max(item["last_ts"], row["last_ts"] or 0)
+            item["port_counts"].append((int(row["port"] or 0), row["hits"] or 0))
+
+        items = sorted(buckets.values(), key=lambda x: x["hits"], reverse=True)[:limit]
+        total = sum((i["hits"] or 0) for i in items) or 1
+        out = []
+        for item in items:
+            # 先按被尝试次数降序，次数相同按端口号升序，稳定的「重点端口在前」
+            ports = sorted(item.pop("port_counts"), key=lambda p: (-p[1], p[0]))
+            item["ports"] = len(ports)
+            item["port_list"] = [p for p, _ in ports[:per_ip]]
+            item["port_rest"] = max(0, len(ports) - per_ip)
+            item["share"] = round((item["hits"] or 0) / total * 100, 1)
+            out.append(item)
         return out
 
     # -------------------------------------------------------------- 日 / 月汇总

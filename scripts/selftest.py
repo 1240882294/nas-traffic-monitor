@@ -236,6 +236,23 @@ def test_summary():
     row = next((r for r in st.summary("day") if r["key"] == today), None)
     check("被拒次数进入当天汇总", bool(row) and row["blocked"] == 2, str(row))
 
+    st.add_blocked({"ts": now, "proto": "udp", "src_ip": "45.1.1.1", "src_port": 5001,
+                    "dst_ip": "192.168.1.10", "dst_port": 161, "direction": "inbound",
+                    "service": "SNMP", "reason": "无响应"})
+    top = next((t for t in st.top_blocked(now - 3600) if t["ip"] == "45.1.1.1"), None)
+    check("拦截来源带端口号列表",
+          bool(top) and top["ports"] == 2 and 445 in top["port_list"], str(top))
+    hit = st.query_blocked(now - 3600, query="161")
+    check("按端口号搜索拦截记录", [b["dst_port"] for b in hit] == [161], str(hit[:1]))
+    hit = st.query_blocked(now - 3600, query="SMB")
+    check("按服务名搜索拦截记录", [b["dst_port"] for b in hit] == [445], str(hit[:1]))
+    hit = st.query_blocked(now - 3600, proto="udp")
+    check("按协议过滤拦截记录", hit and all(b["proto"] == "udp" for b in hit), str(hit[:1]))
+    ports = [b["dst_port"] for b in st.query_blocked(now - 3600, order="port")]
+    check("按目标端口排序", ports == sorted(ports), str(ports))
+    hits = [b["hits"] for b in st.query_blocked(now - 3600, order="hits")]
+    check("按尝试次数排序", hits == sorted(hits, reverse=True), str(hits))
+
     old_day = (date.today() - timedelta(days=100)).isoformat()
     mid_day = (date.today() - timedelta(days=3)).isoformat()
     st.seed_daily([(old_day, "inbound", "tcp", 999, 1),

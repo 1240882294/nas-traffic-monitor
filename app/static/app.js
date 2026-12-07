@@ -148,10 +148,13 @@ async function fetchMeta() {
     $('#footRight').textContent = addr ? `本机地址 ${addr}` : '';
 
     const ret = state.meta.retention || {};
+    const detailH = ret.detail_hours || 48;
+    $('#detailHours').textContent = detailH;
+    $('#footDetail').textContent = detailH;
+    if ($('#kpiDetail')) $('#kpiDetail').textContent = detailH;
+    if ($('#sumTrace')) $('#sumTrace').textContent = detailH;
     if (ret.summary_days) {
       $('#sumDays').textContent = ret.summary_days;
-      $('#detailHours').textContent = ret.detail_hours;
-      $('#footDetail').textContent = ret.detail_hours;
       syncDateBounds();
     }
     const st = state.meta.storage || {};
@@ -186,7 +189,7 @@ async function refresh() {
     proto: state.proto,
     scope: state.scope,
     q: state.q,
-    order: state.tab === 'blocked' ? 'last' : state.sort,
+    order: state.sort,
     limit: '80',
   });
   try {
@@ -464,11 +467,17 @@ function renderBlockedBars(items) {
   const max = Math.max(...items.map((i) => i.hits || 0), 1);
   box.innerHTML = items.slice(0, 6).map((it) => {
     const w = Math.max(2, ((it.hits || 0) / max) * 100);
+    const ports = it.port_list || [];
+    const rest = it.port_rest ? ` +${it.port_rest}` : '';
+    const portText = ports.length ? ports.map((p) => ':' + p).join(' ') + rest : '端口未知';
+    const portTitle = ports.length
+      ? `被尝试端口：${ports.join(', ')}${it.port_rest ? ` 等 ${it.ports} 个` : ''}`
+      : '未记录到端口';
     return `<div class="bar-item">
       <div class="bar-top">
         <span class="bar-ip" data-ip="${esc(it.ip)}">${esc(it.ip)}</span>
         <span class="bar-val">${fmtNum(it.hits)} 次</span>
-        <span class="bar-meta">${geoLine(it.geo)}<span class="bar-sub">${it.ports || 0} 个端口</span></span>
+        <span class="bar-meta">${geoLine(it.geo)}<span class="bar-sub ports" title="${esc(portTitle)}">${esc(portText)}</span></span>
       </div>
       <div class="bar-track"><div class="bar-fill bad" style="width:${w.toFixed(1)}%"></div></div>
     </div>`;
@@ -527,36 +536,72 @@ const FLOW_HEAD = `<tr>
 
 const BLOCK_HEAD = `<tr>
   <th>最后尝试</th><th>方向</th><th>对端 IP</th><th>端口</th><th>协议</th>
-  <th>服务</th><th>原因</th><th class="num">尝试次数</th>
+  <th>服务</th><th>原因</th><th class="num">次数</th>
 </tr>`;
 
 const DIR_META = {
-  inbound: { cls: 'in', text: '↓ 入站' },
-  outbound: { cls: 'out', text: '↑ 出站' },
+  inbound: { cls: 'in', icon: '↓', label: '入站', text: '↓ 入站' },
+  outbound: { cls: 'out', icon: '↑', label: '出站', text: '↑ 出站' },
 };
+
+/* 手机端把过长的原因压成短标签，避免一行被撑爆 */
+function shortReason(reason) {
+  if (!reason) return '被拦截';
+  if (reason.includes('RST')) return '被拒绝';
+  if (reason.includes('丢弃')) return '被丢弃';
+  if (reason.includes('无响应')) return '无响应';
+  return reason.length > 8 ? reason.slice(0, 8) + '…' : reason;
+}
+
+/* 排序项按视图切换：连接看流量，拦截看次数与端口 */
+const SORT_OPTIONS = {
+  flows: [['last', '最近活动'], ['bytes', '流量最大'], ['in', '流入最多'], ['out', '流出最多']],
+  blocked: [['last', '最近尝试'], ['hits', '尝试次数'], ['port', '目标端口']],
+};
+let sortTab = '';
+
+function syncSortOptions() {
+  const key = state.tab === 'blocked' ? 'blocked' : 'flows';
+  const list = SORT_OPTIONS[key];
+  const sel = $('#sortSel');
+  if (key !== sortTab) {
+    sortTab = key;
+    sel.innerHTML = list.map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
+  }
+  if (!list.some(([v]) => v === state.sort)) state.sort = list[0][0];
+  sel.value = state.sort;
+}
 
 function renderTable(d) {
   const head = $('#tableHead');
   const body = $('#tableBody');
   const isBlocked = state.tab === 'blocked';
   head.innerHTML = isBlocked ? BLOCK_HEAD : FLOW_HEAD;
-  $('#protoSeg').style.visibility = isBlocked ? 'hidden' : 'visible';
-  $('#sortSel').style.visibility = isBlocked ? 'hidden' : 'visible';
+  syncSortOptions();
+  const hours = (state.meta && state.meta.retention && state.meta.retention.detail_hours) || 48;
+  const stretch = $('#flowTable');
+  if (stretch) stretch.dataset.view = isBlocked ? 'blocked' : 'flows';
 
   if (isBlocked) {
     const rows = d.blocked || [];
     if (!rows.length) {
-      body.innerHTML = `<tr class="empty-row"><td colspan="8"><span class="big">没有被拦截的访问</span>最近 48 小时内没有检测到被丢弃或被拒绝的访问</td></tr>`;
+      const hint = state.q
+        ? `没有匹配 “${esc(state.q)}” 的拦截记录`
+        : `最近 ${hours} 小时内没有检测到被丢弃或被拒绝的访问`;
+      body.innerHTML = `<tr class="empty-row"><td colspan="8"><span class="big">${hint}</span>换个关键词，或清空搜索后再看</td></tr>`;
     } else {
       body.innerHTML = rows.map((b) => {
         const outbound = b.direction === 'outbound';
         const peer = b.peer_ip || (outbound ? b.dst_ip : b.src_ip) || '';
-        const dir = outbound ? { cls: 'out', text: '↑ 出站' } : { cls: 'in', text: '↓ 入站' };
+        const dir = outbound ? DIR_META.outbound : DIR_META.inbound;
         return `<tr>
         <td class="mono-time">${fmtDateTime(b.ts)}</td>
-        <td><span class="dir ${dir.cls}">${dir.text}</span></td>
+        <td><span class="dir ${dir.cls}"><i class="dir-ico">${dir.icon}</i><span class="dir-lbl">${dir.label}</span></span></td>
         <td>${ipCell(peer, 0, b.geo)}</td>
-        <td class="port-cell">${b.src_port || 0} <span class="arrow">→</span> ${b.dst_port || 0}</td>
+        <td class="port-cell">
+          <span class="port-main"><span class="port-src">${b.src_port || 0} <span class="arrow">→</span> </span>${b.dst_port || 0}</span>
+          <span class="port-side"><span class="ps-main">${esc((b.proto || '').toUpperCase())} · ${esc(b.service || '未知端口')}</span><em class="ps-reason">${esc(shortReason(b.reason))}</em></span>
+        </td>
         <td><span class="proto ${esc(b.proto)}">${esc((b.proto || '').toUpperCase())}</span></td>
         <td><span class="svc">${esc(b.service || '未知')}</span></td>
         <td><span class="status ${b.reason && b.reason.includes('RST') ? 'refused' : 'blocked'}"><i></i>${esc(b.reason || '被拦截')}</span></td>
@@ -564,7 +609,7 @@ function renderTable(d) {
       </tr>`;
       }).join('');
     }
-    $('#tableInfo').innerHTML = `共 <b>${fmtNum(rows.length)}</b> 条被拒记录（最近 48 小时）· 含入站与出站`;
+    $('#tableInfo').innerHTML = `共 <b>${fmtNum(rows.length)}</b> 条被拒记录（最近 ${hours} 小时）· 含入站与出站 · 可按 IP / 端口 / 服务搜索`;
     return;
   }
 
@@ -615,11 +660,14 @@ function renderSummary(d) {
   state.summary.data = d;
   const rows = d.rows || [];
   const ret = d.retention || {};
+  const detailH = ret.detail_hours || 48;
   if (ret.summary_days) {
     $('#sumDays').textContent = ret.summary_days;
-    $('#detailHours').textContent = ret.detail_hours;
-    $('#footDetail').textContent = ret.detail_hours;
   }
+  $('#detailHours').textContent = detailH;
+  $('#footDetail').textContent = detailH;
+  if ($('#kpiDetail')) $('#kpiDetail').textContent = detailH;
+  if ($('#sumTrace')) $('#sumTrace').textContent = detailH;
 
   if (!rows.length) {
     $('#sumBody').innerHTML = `<tr><td colspan="7"><div class="empty small">还没有汇总记录，产生流量后这里会自动按天归档</div></td></tr>`;
@@ -673,8 +721,9 @@ function renderSumStrip(r, d) {
 
   const isDay = d.period === 'day';
   const traceable = isDay && r.detail !== false;
+  const detailH = (d.retention && d.retention.detail_hours) || 48;
   const sub = isDay
-    ? `${WEEK[new Date(r.key + 'T00:00:00').getDay()]} · ${traceable ? '明细可追溯' : '明细已滚出 48 小时窗口'}`
+    ? `${WEEK[new Date(r.key + 'T00:00:00').getDay()]} · ${traceable ? '明细可追溯' : `明细已滚出 ${detailH} 小时窗口`}`
     : '月度汇总 · 该月全部流量';
 
   $('#sumStrip').innerHTML = `
@@ -740,11 +789,8 @@ function bindEvents() {
     if (!btn) return;
     $$('#tabs button').forEach((b) => b.classList.toggle('on', b === btn));
     state.tab = btn.dataset.tab;
+    syncSortOptions();   // 先切排序项，避免用上一个视图的排序值发请求
     try { history.replaceState(null, '', '#' + state.tab); } catch (err) { /* noop */ }
-    if (state.tab === 'blocked') {
-      state.q = '';
-      $('#searchInput').value = '';
-    }
     refresh();
   });
 
@@ -807,6 +853,7 @@ function bindEvents() {
       range: state.range,
       tab: state.tab,
       scope: state.scope,
+      q: state.q,
       direction: state.tab === 'inbound' || state.tab === 'outbound' ? state.tab : 'all',
     });
     window.location.href = '/api/export.csv?' + p.toString();
@@ -819,7 +866,8 @@ function bindEvents() {
     const value = ip.dataset.ip;
     state.q = value;
     $('#searchInput').value = value;
-    if (state.tab === 'blocked') {
+    // 在「被拦截」里点来源 IP，就留在被拦截里继续追这个 IP，不再跳走
+    if (state.tab === 'inbound' || state.tab === 'outbound') {
       state.tab = 'all';
       $$('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === 'all'));
     }

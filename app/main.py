@@ -39,7 +39,7 @@ async def lifespan(app: FastAPI):
         service.stop()
 
 
-app = FastAPI(title="NAS 流量哨兵", version="1.4.0", lifespan=lifespan,
+app = FastAPI(title="NAS 流量哨兵", version="1.4.1", lifespan=lifespan,
               docs_url="/api/docs", openapi_url="/api/openapi.json")
 
 
@@ -193,12 +193,16 @@ def dashboard(
                                     status=status, query=q, limit=limit,
                                     order=order_by, scope=scope)
 
-    blocked_since = now - max(seconds, 86400)
-    # 拦截记录全部来自外网入站，选择“仅内网”时清空，避免口径矛盾
+    # 被拦截明细按 DETAIL_HOURS 追溯（默认 48 小时），与顶部时间范围解耦：
+    # 切到「被拦截」就是想查这两天的记录，不该被 15 分钟这类区间限制。
+    top_since = now - 86400          # TOP 榜固定看最近 24 小时
+    detail_since = now - cfg.DETAIL_HOURS * 3600
+    # 拦截记录全部来自外网，选择“仅内网”时清空，避免口径矛盾
     blocked_window = 0 if scope == "lan" else s.store.blocked_count(since)
     blocked_day = 0 if scope == "lan" else s.store.blocked_count(now - 86400)
-    top_blocked = [] if scope == "lan" else s.store.top_blocked(blocked_since)
-    blocked = (s.store.query_blocked(blocked_since, limit=120, query=q)
+    top_blocked = [] if scope == "lan" else s.store.top_blocked(top_since)
+    blocked = (s.store.query_blocked(detail_since, limit=200, query=q,
+                                     proto=proto, order=order)
                if tab == "blocked" and scope != "lan" else [])
     top_src = s.store.top_talkers(since, "src", scope=scope)
     top_dst = s.store.top_talkers(since, "dst", scope=scope)
@@ -263,10 +267,12 @@ def api_flows(request: Request, rng: str = Query("1h", alias="range"),
 
 @app.get("/api/blocked")
 def api_blocked(request: Request, rng: str = Query("24h", alias="range"),
-                q: str = "", limit: int = 200):
+                q: str = "", proto: str = "all", order: str = "last", limit: int = 200):
     s = svc(request)
-    since = time.time() - RANGES.get(rng, 86400)
-    blocked = s.store.query_blocked(since, limit=limit, query=q)
+    # 与界面一致：直接按 DETAIL_HOURS 追溯，rng 仅在用户主动传更短区间时收窄
+    span = min(RANGES.get(rng, cfg.DETAIL_HOURS * 3600), cfg.DETAIL_HOURS * 3600)
+    since = time.time() - span
+    blocked = s.store.query_blocked(since, limit=limit, query=q, proto=proto, order=order)
     _with_geo(s, blocked=blocked)
     return {"blocked": blocked}
 
@@ -298,7 +304,7 @@ def api_summary(request: Request, period: str = "day", start: str = "",
 @app.get("/api/export.csv")
 def export_csv(request: Request, rng: str = Query("24h", alias="range"),
                direction: str = "all", tab: str = "all", scope: str = "all",
-               period: str = "day"):
+               period: str = "day", q: str = ""):
     s = svc(request)
     since = time.time() - RANGES.get(rng, 86400)
     buf = io.StringIO()
@@ -315,7 +321,8 @@ def export_csv(request: Request, rng: str = Query("24h", alias="range"),
     elif tab == "blocked":
         writer.writerow(["最后尝试时间", "首次尝试时间", "次数", "方向", "对端IP", "对端归属地",
                          "对端端口", "本端端口", "协议", "服务", "原因"])
-        rows = s.store.query_blocked(since, limit=5000)
+        rows = s.store.query_blocked(time.time() - cfg.DETAIL_HOURS * 3600,
+                                     limit=5000, query=q)
         _with_geo(s, blocked=rows)
         for ev in rows:
             outbound = ev.get("direction") == "outbound"

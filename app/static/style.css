@@ -750,6 +750,12 @@ body {
 
 .num-ip { font-family: var(--mono); color: #cbd5e1; }
 .port-cell { font-family: var(--mono); color: #cbd5e1; }
+.port-side { display: none; }
+.bar-sub.ports {
+  font-family: var(--mono);
+  color: #f0a6a6;
+  letter-spacing: 0.2px;
+}
 .mono-time { font-family: var(--mono); color: #b6c2d4; font-size: 11.5px; }
 .num { text-align: right; font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; }
 .num.in { color: #67e8f9; }
@@ -837,6 +843,37 @@ body {
   .sum-split { width: 64px; }
   .sum-wrap { max-height: 300px; }
   .summary-card { padding: 14px 12px 12px; }
+
+  /* 被拦截：手机上把「服务 / 原因」收进端口单元格，让端口号与次数同屏 */
+  #flowTable[data-view="blocked"] { table-layout: fixed; width: 100%; min-width: 0; }
+  #flowTable[data-view="blocked"] th:nth-child(1) { width: 62px; }
+  #flowTable[data-view="blocked"] th:nth-child(2) { width: 30px; }
+  #flowTable[data-view="blocked"] th:nth-child(4) { width: 72px; }
+  #flowTable[data-view="blocked"] th:nth-child(8) { width: 36px; }
+  #flowTable[data-view="blocked"] th:nth-child(5),
+  #flowTable[data-view="blocked"] td:nth-child(5),
+  #flowTable[data-view="blocked"] th:nth-child(6),
+  #flowTable[data-view="blocked"] td:nth-child(6),
+  #flowTable[data-view="blocked"] th:nth-child(7),
+  #flowTable[data-view="blocked"] td:nth-child(7) { display: none; }
+  #flowTable[data-view="blocked"] .port-src { display: none; }
+  #flowTable[data-view="blocked"] .port-side {
+    display: block; font-family: inherit; font-size: 9.5px;
+    color: var(--muted-2); margin-top: 3px; white-space: normal; line-height: 1.3;
+    word-break: break-word; overflow-wrap: anywhere;
+  }
+  #flowTable[data-view="blocked"] .ps-reason { display: block; font-style: normal; color: #c98b8b; }
+  #flowTable[data-view="blocked"] .mono-time { white-space: normal; line-height: 1.35; font-size: 11px; }
+  #flowTable[data-view="blocked"] td, #flowTable[data-view="blocked"] th { padding: 8px 6px; }
+  #flowTable[data-view="blocked"] .dir { padding: 2px 5px; gap: 0; }
+  #flowTable[data-view="blocked"] .dir-lbl { display: none; }
+  #flowTable[data-view="blocked"] td:nth-child(3) { overflow: hidden; }
+  #flowTable[data-view="blocked"] .ip-block { max-width: 100%; }
+  #flowTable[data-view="blocked"] .ip-line { min-width: 0; max-width: 100%; overflow: hidden; }
+  #flowTable[data-view="blocked"] .ip { flex: 0 1 auto; }
+  #flowTable[data-view="blocked"] .ip-tag { flex: none; }
+  #flowTable[data-view="blocked"] .ip { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #flowTable[data-view="blocked"] .ip-geo { max-width: 100%; }
 
   .topbar { flex-direction: column; align-items: stretch; gap: 12px; }
   .top-actions { justify-content: space-between; gap: 8px; }
