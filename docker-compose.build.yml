@@ -29,6 +29,7 @@ services:
       PORT: ${PORT:-8787}
       DB_PATH: /data/traffic.db
       EXTRA_LOCAL_NETS: ${EXTRA_LOCAL_NETS:-}
+      WAN_PUBLIC_ONLY: ${WAN_PUBLIC_ONLY:-1}
       DETAIL_HOURS: ${DETAIL_HOURS:-48}
       SUMMARY_DAYS: ${SUMMARY_DAYS:-90}
       SEED_DEMO: ${SEED_DEMO:-0}

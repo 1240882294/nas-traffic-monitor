@@ -68,7 +68,9 @@ def ipv6(src: str, dst: str, nxt: int, payload: bytes) -> bytes:
 
 NAS = "192.168.1.10"
 LAN_CLIENT = "192.168.1.23"
-REMOTE = "203.0.113.45"
+LAN_OTHER_SEGMENT = "192.168.2.50"  # 跨 VLAN 私网：不算公网
+REMOTE = "8.8.8.8"                   # 真公网：算公网
+DOC_ADDR = "203.0.113.45"            # 文档保留地址：不算公网
 
 
 def test_parse():
@@ -160,6 +162,34 @@ def test_scope():
     rows = t2.take_series()
     check("内部流量另记 lan_in", any(r[1] == "lan_in" and r[3] == 1500 for r in rows), str(rows))
     check("全量入站同样计数", any(r[1] == "inbound" and r[3] == 1500 for r in rows), str(rows))
+
+
+def test_public_scope():
+    """公网口径：只有真公网 IP 算 wan，跨网段私网/保留/CGNAT 一律算 lan。"""
+    print("\n[5b] 公网作用域判定（WAN_PUBLIC_ONLY）")
+
+    def scope_of(peer):
+        t = FlowTable(FakeLocal({NAS}))
+        # 对端发起到 NAS 的包，peer 是对端
+        t.on_packet(4500.0, "tcp", peer, NAS, 50000, 443, 60, 0x02, None, "eth0")
+        return list(t.flows.values())[0].scope
+
+    check("真公网 IPv4 = 公网", scope_of("8.8.8.8") == "wan", scope_of("8.8.8.8"))
+    check("真公网 IPv6 = 公网", scope_of("2400:3200::1") == "wan", scope_of("2400:3200::1"))
+    check("跨 VLAN 私网 = 内网", scope_of(LAN_OTHER_SEGMENT) == "lan", scope_of(LAN_OTHER_SEGMENT))
+    check("10.x 私网 = 内网", scope_of("10.0.0.5") == "lan", scope_of("10.0.0.5"))
+    check("172.16 私网 = 内网", scope_of("172.16.5.5") == "lan", scope_of("172.16.5.5"))
+    check("169.254 链路本地 = 内网", scope_of("169.254.1.1") == "lan", scope_of("169.254.1.1"))
+    check("100.64 CGNAT = 内网", scope_of("100.64.0.1") == "lan", scope_of("100.64.0.1"))
+    check("文档保留地址 = 内网", scope_of(DOC_ADDR) == "lan", scope_of(DOC_ADDR))
+    check("IPv6 ULA = 内网", scope_of("fc00::1") == "lan", scope_of("fc00::1"))
+
+    # 公网被算作 wan 时才会计入拦截判定：跨网段私网 SYN 无回应不应报“公网拦截”
+    events = []
+    t = FlowTable(FakeLocal({NAS}), on_blocked=events.append)
+    t.on_packet(4600.0, "tcp", LAN_OTHER_SEGMENT, NAS, 50001, 445, 60, 0x02, None, "eth0")
+    t.maintenance(now=4610.0)
+    check("跨网段私网 SYN 无回应不当公网拦截", len(events) == 0, str(events))
 
 
 def test_series():
@@ -432,6 +462,7 @@ if __name__ == "__main__":
     test_blocked()
     test_refused()
     test_scope()
+    test_public_scope()
     test_series()
     test_iptables_log()
     test_summary()

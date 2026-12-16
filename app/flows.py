@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass
 
 from . import config as cfg
+from .netinfo import is_public
 
 # 常见服务端口，便于一眼看出“访问的是什么”
 SERVICE_MAP = {
@@ -155,7 +156,15 @@ class FlowTable:
             return
 
         direction = "inbound" if dst_local else "outbound"
-        scope = "lan" if (src_local and dst_local) else "wan"
+        # 作用域判定：默认按“对端 IP 是否公网”划分，而不是按网段。
+        # 这样跨 VLAN / 私有段 / CGNAT / 链路本地都算内网，只有真正可路由的
+        # 公网地址才算 wan，界面上“仅公网”才是名副其实的公网流量。
+        # WAN_PUBLIC_ONLY=0 可退回旧的“跨本地网段即公网”口径。
+        if cfg.WAN_PUBLIC_ONLY:
+            peer = src if dst_local else dst
+            scope = "wan" if is_public(peer) else "lan"
+        else:
+            scope = "lan" if (src_local and dst_local) else "wan"
 
         with self.lock:
             flow = self._lookup(proto, src, sport, dst, dport)

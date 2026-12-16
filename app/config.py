@@ -45,6 +45,12 @@ EXTRA_LOCAL_NETS = _env_list("EXTRA_LOCAL_NETS", "")
 # 是否忽略组播/广播（mDNS、SSDP 等噪声），默认开启
 IGNORE_MULTICAST = _env_bool("IGNORE_MULTICAST", True)
 
+# “仅公网”作用域的判定口径：
+#   1 = 按对端 IP 是否是公网可路由地址（推荐）。跨 VLAN / 私有段 / CGNAT /
+#       链路本地一律算内网，不再误计入“公网流量”。
+#   0 = 旧行为：按“对端是否在本地网段集合里”判定（会把跨网段内网算成公网）。
+WAN_PUBLIC_ONLY = _env_bool("WAN_PUBLIC_ONLY", True)
+
 # ---- 判定规则 ------------------------------------------------------------
 # SYN 发出后多少秒没有任何回应 -> 判定为“被拦截”
 BLOCK_TIMEOUT = _env_float("BLOCK_TIMEOUT", 8.0)

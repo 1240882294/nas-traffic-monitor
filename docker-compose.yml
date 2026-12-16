@@ -30,6 +30,8 @@ services:
       DB_PATH: /data/traffic.db
       # 额外的内网网段（例如 VPN、旁路镜像网段），逗号分隔 CIDR
       EXTRA_LOCAL_NETS: ${EXTRA_LOCAL_NETS:-}
+      # “仅公网”判定：1=按对端是否公网 IP（推荐）；0=旧的跨网段即公网
+      WAN_PUBLIC_ONLY: ${WAN_PUBLIC_ONLY:-1}
       # 明细保留 48 小时：IP、端口、被拒记录都可回溯两天
       DETAIL_HOURS: ${DETAIL_HOURS:-48}
       # 汇总（按天/按月）保留 90 天，到点自动覆盖

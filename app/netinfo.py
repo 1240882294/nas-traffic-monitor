@@ -14,6 +14,24 @@ SIOCGIFNETMASK = 0x891B
 SKIP_IFACES = ("lo", "docker", "veth", "br-", "virbr", "tun", "tap", "cni", "flannel", "kube")
 
 
+def is_public(ip: str) -> bool:
+    """IP 是否为公网（全局可路由）地址。
+
+    用标准库的 is_global：RFC1918 私网、回环、链路本地(169.254/fe80)、
+    运营商级 NAT(100.64/10)、文档/基准地址(203.0.113/198.18)、组播、
+    IPv6 ULA(fc00::/7) 等全部判为 False，只有真正能在公网上路由的地址为 True。
+    IPv4-mapped IPv6（::ffff:x.x.x.x）先还原成 IPv4 再判断。
+    """
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return bool(addr.is_global)
+
+
 def list_interfaces() -> list[str]:
     try:
         return [name for _, name in socket.if_nameindex()]
