@@ -43,6 +43,14 @@ services:
       DETAIL_HOURS: "48"
       # 汇总保留 90 天（约三个月），更早的自动覆盖
       SUMMARY_DAYS: "90"
+      # ---- 应用流量账本（界面「应用流量」标签）----
+      # 1 = 开启按容器/IP对/端口/协议的流量统计
+      APP_TRAFFIC_ENABLED: "1"
+      # 应用账本按自然天滚动保留 7 天，第 8 天自动覆盖
+      APP_HISTORY_DAYS: "7"
+      # 1 = 通过 docker.sock 自动识别容器名/IP；识别不到的在界面手动改名
+      DOCKER_DISCOVERY: "1"
+      DOCKER_SOCKET: /var/run/docker.sock
       # 1 = 首次启动写入演示数据，仅用于预览界面；正式使用保持 0
       SEED_DEMO: "0"
       # 可选：宿主机 iptables 日志，用于精确识别被防火墙丢弃的访问
@@ -67,6 +75,9 @@ services:
       - /volume1/docker/monitor/data:/data
       # IPv4 归属地库：把 ip2region.xdb 放进上面这个目录，重启容器即自动加载，
       # 无需改任何环境变量；这是唯一的 IPv4 库，镜像不再内置、也不会联网下载
+      # 自动识别 Docker 容器名：挂载 docker.sock（只读）。不需要自动识别可删掉此行，
+      # 应用流量仍可用，只需在界面手动给容器命名
+      - /var/run/docker.sock:/var/run/docker.sock:ro
       # 若已在 NAS 上配置 iptables 日志，取消下一行注释
       # - /var/log/iptables.log:/var/log/iptables.log:ro
 

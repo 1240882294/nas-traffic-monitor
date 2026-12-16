@@ -15,7 +15,12 @@ const state = {
   meta: null,
   hover: -1,
   loading: false,
+  view: 'overview',
   summary: { period: 'day', key: '', data: null, loading: false },
+  apps: {
+    scope: 'all', days: 1, dir: 'all', selected: '',
+    data: null, detail: null, history: null, loading: false,
+  },
 };
 
 const WEEK = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -782,6 +787,57 @@ function pickSumRow(key, scroll) {
 
 /* ----------------------------------------------------------------- events */
 function bindEvents() {
+  // 顶层视图切换：总览 / 应用流量
+  $('#viewTabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-view]');
+    if (!btn) return;
+    switchView(btn.dataset.view);
+  });
+
+  $('#appScopeSeg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-scope]');
+    if (!btn) return;
+    $$('#appScopeSeg button').forEach((b) => b.classList.toggle('on', b === btn));
+    state.apps.scope = btn.dataset.scope;
+    refreshApps();
+  });
+  $('#appDaysSeg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-days]');
+    if (!btn) return;
+    $$('#appDaysSeg button').forEach((b) => b.classList.toggle('on', b === btn));
+    state.apps.days = Number(btn.dataset.days);
+    refreshApps();
+  });
+  $('#appDirSeg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-dir]');
+    if (!btn) return;
+    $$('#appDirSeg button').forEach((b) => b.classList.toggle('on', b === btn));
+    state.apps.dir = btn.dataset.dir;
+    refreshAppDetail();
+  });
+  $('#appList').addEventListener('click', (e) => {
+    const item = e.target.closest('.app-item');
+    if (!item) return;
+    state.apps.selected = item.dataset.ip || '';
+    $$('#appList .app-item').forEach((b) => b.classList.toggle('on', b === item));
+    refreshAppDetail();
+    refreshAppHistory();
+  });
+  $('#aliasAddBtn').addEventListener('click', () => openAliasDialog());
+  $('#aliasList').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const row = btn.closest('.alias-row');
+    const ip = row && row.dataset.ip;
+    if (!ip) return;
+    if (btn.dataset.act === 'edit') {
+      const nameEl = $('.al-name', row);
+      openAliasDialog(ip, nameEl ? nameEl.textContent : '');
+    } else if (btn.dataset.act === 'del') {
+      deleteAlias(ip);
+    }
+  });
+
   $('#rangeSeg').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-range]');
     if (!btn) return;
@@ -936,6 +992,262 @@ function showTip(idx, left, rect) {
   tip.style.opacity = 1;
 }
 
+/* ================================================================== 应用流量 */
+const APP_KIND_LABEL = { nas: 'NAS', container: '容器', alias: '自定义', unknown: 'IP' };
+const APP_KIND_ICON = { nas: 'NAS', container: 'DCK', alias: '✎', unknown: 'IP' };
+
+function switchView(view) {
+  state.view = view;
+  $$('#viewTabs button').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
+  $('#overviewView').hidden = view !== 'overview';
+  $('#appsView').hidden = view !== 'apps';
+  if (view === 'apps') {
+    refreshApps();
+  } else {
+    // 从应用页返回时恢复 2 秒总览刷新
+    setLive(state.paused ? 'paused' : 'ok');
+  }
+}
+
+async function refreshApps() {
+  const A = state.apps;
+  if (A.loading) return;
+  A.loading = true;
+  const p = new URLSearchParams({ scope: A.scope, days: String(A.days) });
+  try {
+    const res = await fetch('/api/apps?' + p.toString(), { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const d = await res.json();
+    A.data = d;
+    renderIdentityBar(d);
+    renderAppList(d);
+    renderAliases(d.aliases || []);
+    // 自动选中第一个应用
+    const apps = d.apps || [];
+    if (!A.selected || !apps.some((a) => a.ip === A.selected)) {
+      A.selected = apps.length ? apps[0].ip : '';
+      $$('#appList .app-item').forEach((b) => b.classList.toggle('on', b.dataset.ip === A.selected));
+    }
+    if (A.selected) { refreshAppDetail(); refreshAppHistory(); }
+    else { clearAppDetail(); }
+  } catch (e) {
+    $('#appList').innerHTML = '<div class="empty small">应用流量加载失败，稍后自动重试</div>';
+  } finally {
+    A.loading = false;
+  }
+}
+
+function renderIdentityBar(d) {
+  const idn = d.identity || {};
+  const dock = idn.docker || {};
+  const enabled = d.apps && idn;
+  const dockOk = dock.ok;
+  const cont = dock.containers || 0;
+  $('#appIdentityBar').innerHTML = `
+    <div class="id-chip ${dockOk ? 'ok' : 'off'}"><span class="dot"></span>
+      Docker 自动识别 <b>${dockOk ? '已连接' : '未启用'}</b>
+      <span class="muted">${dockOk ? `${cont} 个容器` : (dock.error || '未挂载 docker.sock')}</span></div>
+    <div class="id-chip"><span class="dot"></span>本机地址 <b>${(idn.local_ips || []).length}</b> 个</div>
+    <div class="id-chip"><span class="dot"></span>账本保留 <b>${d.history_days || 7}</b> 天（自动覆盖）</div>`;
+}
+
+function renderAppList(d) {
+  const apps = d.apps || [];
+  $('#appCount').textContent = apps.length + ' 个应用';
+  if (!apps.length) {
+    $('#appList').innerHTML = '<div class="empty small">暂无应用流量，产生流量后自动出现</div>';
+    return;
+  }
+  $('#appList').innerHTML = apps.map((a) => {
+    const kind = a.kind || 'unknown';
+    const rate = (a.rate_in || 0) + (a.rate_out || 0);
+    return `<div class="app-item kind-${esc(kind)} ${a.ip === state.apps.selected ? 'on' : ''}" data-ip="${esc(a.ip)}">
+      <div class="ai-top">
+        <div class="ai-icon">${APP_KIND_ICON[kind] || 'IP'}</div>
+        <div style="min-width:0">
+          <div class="ai-name">${esc(a.name)}</div>
+          <div class="ai-image">${esc(a.image || APP_KIND_LABEL[kind] || '')}</div>
+        </div>
+      </div>
+      <div class="ai-total">${fmtBytes(a.bytes_total)}</div>
+      <div class="ai-rate"><span class="in">↓${fmtRate(a.rate_in)}</span> <span class="out">↑${fmtRate(a.rate_out)}</span></div>
+      <div class="ai-meta"><span>${a.peers || 0} 个对端</span><span>入 ${fmtBytes(a.bytes_in)}</span><span>出 ${fmtBytes(a.bytes_out)}</span>${a.custom ? '<span style="color:var(--ok)">已改名</span>' : ''}</div>
+    </div>`;
+  }).join('');
+}
+
+async function refreshAppDetail() {
+  const A = state.apps;
+  if (!A.selected) return;
+  const p = new URLSearchParams({
+    ip: A.selected, scope: A.scope, dir: A.dir,
+    days: String(A.days), limit: '200',
+  });
+  try {
+    const res = await fetch('/api/app-detail?' + p.toString(), { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    A.detail = await res.json();
+    renderAppDetail(A.detail);
+  } catch (e) {
+    $('#appPeerBody').innerHTML = '<tr><td colspan="7"><div class="empty small">明细加载失败</div></td></tr>';
+  }
+}
+
+function renderAppDetail(d) {
+  const app = d.app || {};
+  $('#appDetailTitle').textContent = app.name || d.ip || '应用明细';
+  $('#appDetailSub').textContent = `${d.ip || ''}${app.image ? ' · ' + app.image : ''} · ${APP_KIND_LABEL[app.kind] || ''} · ${d.scope === 'wan' ? '仅公网' : d.scope === 'lan' ? '仅内网' : '全部网络'}`;
+  const peers = d.peers || [];
+  if (!peers.length) {
+    $('#appPeerBody').innerHTML = '<tr><td colspan="7"><div class="empty small">该应用在此条件下暂无明细</div></td></tr>';
+    return;
+  }
+  $('#appPeerBody').innerHTML = peers.map((r) => {
+    const inbound = r.direction === 'inbound';
+    return `<tr>
+      <td class="muted">${esc(app.name || d.ip || '本机')}</td>
+      <td><span class="peer-name">${esc(r.peer_name)}</span><br><span class="peer-ip">${esc(r.peer_ip)}</span></td>
+      <td><span class="svc">${esc(r.service || r.port || '—')}</span>${r.port ? `<span class="port">:${r.port}</span>` : ''}</td>
+      <td><span class="proto ${esc(r.proto)}">${esc((r.proto || '').toUpperCase())}</span></td>
+      <td><span class="dir-tag ${inbound ? 'in' : 'out'}">${inbound ? '入站' : '出站'}</span></td>
+      <td class="num total"><b>${fmtBytes(r.bytes)}</b><br><span class="muted">${fmtNum(r.pkts)} 包</span></td>
+      <td class="muted">${relTime(r.last_seen)}</td>
+    </tr>`;
+  }).join('');
+}
+
+function clearAppDetail() {
+  $('#appDetailTitle').textContent = 'IP 对实时明细';
+  $('#appDetailSub').textContent = '选择一个应用';
+  $('#appPeerBody').innerHTML = '<tr><td colspan="7"><div class="empty small">点选左侧应用查看明细</div></td></tr>';
+  $('#appHistCanvas').getContext('2d').clearRect(0, 0, $('#appHistCanvas').width, $('#appHistCanvas').height);
+}
+
+async function refreshAppHistory() {
+  const A = state.apps;
+  const p = new URLSearchParams({
+    ip: A.selected, scope: A.scope, days: '7',
+  });
+  try {
+    const res = await fetch('/api/app-history?' + p.toString(), { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    A.history = await res.json();
+    renderAppHistory(A.history);
+  } catch (e) { /* 忽略 */ }
+}
+
+function renderAppHistory(d) {
+  const canvas = $('#appHistCanvas');
+  const rows = d.rows || [];
+  const wrap = canvas.parentElement;
+  const dpr = window.devicePixelRatio || 1;
+  const w = wrap.clientWidth, h = wrap.clientHeight;
+  canvas.width = w * dpr; canvas.height = h * dpr;
+  canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+  $('#appHistSub').textContent = d.ip ? `${d.ip} · 按自然天滚动，保留 ${d.history_days || 7} 天` : `全部应用 · 保留 ${d.history_days || 7} 天`;
+
+  const pad = { l: 44, r: 12, t: 14, b: 24 };
+  const iw = Math.max(10, w - pad.l - pad.r), ih = Math.max(10, h - pad.t - pad.b);
+  const maxV = Math.max(1, ...rows.map((r) => Math.max(r.bytes_in || 0, r.bytes_out || 0)));
+  // 网格 + Y 轴
+  ctx.strokeStyle = 'rgba(148,163,184,.10)'; ctx.fillStyle = '#8a9ab3';
+  ctx.font = '10px ' + getComputedStyle(document.body).fontFamily;
+  ctx.textAlign = 'right';
+  for (let i = 0; i <= 3; i++) {
+    const y = pad.t + ih - (ih * i / 3);
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + iw, y); ctx.stroke();
+    ctx.fillText(fmtBytes(maxV * i / 3, 0), pad.l - 6, y + 3);
+  }
+  if (!rows.length) {
+    ctx.fillStyle = '#64748b'; ctx.textAlign = 'center';
+    ctx.fillText('暂无历史数据', pad.l + iw / 2, pad.t + ih / 2);
+    return;
+  }
+  const xAt = (i) => pad.l + (rows.length === 1 ? iw / 2 : iw * i / (rows.length - 1));
+  const yAt = (v) => pad.t + ih - ih * (v / maxV);
+  // 折线
+  const draw = (key, color) => {
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+    rows.forEach((r, i) => {
+      const x = xAt(i), y = yAt(r[key] || 0);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    rows.forEach((r, i) => {
+      ctx.fillStyle = color; ctx.beginPath();
+      ctx.arc(xAt(i), yAt(r[key] || 0), 2.5, 0, Math.PI * 2); ctx.fill();
+    });
+  };
+  draw('bytes_in', '#22d3ee');
+  draw('bytes_out', '#a78bfa');
+  // X 轴日期
+  ctx.fillStyle = '#8a9ab3'; ctx.textAlign = 'center';
+  rows.forEach((r, i) => {
+    const label = (r.day || '').slice(5);
+    ctx.fillText(label, xAt(i), h - 6);
+  });
+}
+
+/* -------------------------------------------------------------- 别名管理 */
+function renderAliases(aliases) {
+  if (!aliases.length) {
+    $('#aliasList').innerHTML = '<div class="empty small">暂无手动别名 · 识别不到的容器可在这里命名</div>';
+    return;
+  }
+  $('#aliasList').innerHTML = aliases.map((a) => `
+    <div class="alias-row" data-ip="${esc(a.ip)}">
+      <span class="al-ip">${esc(a.ip)}</span>
+      <span class="al-name">${esc(a.name)}</span>
+      <span class="al-note">${esc(a.note || '')}</span>
+      <span class="al-act">
+        <button class="mini-btn" data-act="edit">改名</button>
+        <button class="mini-btn danger" data-act="del">删除</button>
+      </span>
+    </div>`).join('');
+}
+
+function openAliasDialog(ip, currentName) {
+  if (ip) {
+    // 修改已有别名
+    const name = window.prompt(`给 ${ip} 重命名：`, currentName || '');
+    if (name === null) return;
+    if (!name.trim()) { toast('名称不能为空'); return; }
+    saveAlias(ip, name.trim());
+  } else {
+    // 新增别名：先填 IP，再填名称
+    const targetIp = window.prompt('输入要命名的 IP（容器 IP 或任意对端 IP）：', '');
+    if (targetIp === null || !targetIp.trim()) return;
+    const name = window.prompt(`把 ${targetIp.trim()} 命名为：`, '');
+    if (name === null || !name.trim()) return;
+    saveAlias(targetIp.trim(), name.trim());
+  }
+}
+
+async function saveAlias(ip, name) {
+  try {
+    const res = await fetch('/api/alias', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ip, name }),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    toast(`已把 ${ip} 命名为 ${name}`);
+    state.apps.selected = ip;
+    refreshApps();
+  } catch (e) { toast('保存失败'); }
+}
+
+async function deleteAlias(ip) {
+  if (!window.confirm(`删除 ${ip} 的别名？`)) return;
+  try {
+    await fetch('/api/alias?ip=' + encodeURIComponent(ip), { method: 'DELETE' });
+    toast('已删除别名 ' + ip);
+    refreshApps();
+  } catch (e) { toast('删除失败'); }
+}
+
 /* -------------------------------------------------------------------- init */
 function readUrlState() {
   const q = new URLSearchParams(location.search);
@@ -955,6 +1267,10 @@ function readUrlState() {
   bindEvents();
   await fetchMeta();
   await Promise.all([refresh(), refreshSummary()]);
-  setInterval(() => { if (!state.paused) refresh(); }, 2000);
+  setInterval(() => {
+    if (state.paused) return;
+    if (state.view === 'apps') refreshApps();
+    else refresh();
+  }, 2000);
   setInterval(() => { if (!state.paused) refreshSummary(); }, 30000);
 })();

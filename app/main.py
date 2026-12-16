@@ -7,14 +7,14 @@ import logging
 import os
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Query, Request, Body
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import config as cfg
-from .flows import PROTO_LABEL, STATUS_LABEL
+from .flows import PROTO_LABEL, STATUS_LABEL, service_of
 from .service import Service
 
 logging.basicConfig(level=logging.INFO,
@@ -116,6 +116,11 @@ def meta(request: Request):
         "retention": {
             "detail_hours": cfg.DETAIL_HOURS,
             "summary_days": cfg.SUMMARY_DAYS,
+            "app_history_days": cfg.APP_HISTORY_DAYS,
+        },
+        "app_traffic": {
+            "enabled": cfg.APP_TRAFFIC_ENABLED,
+            "identity": s.identity.status() if cfg.APP_TRAFFIC_ENABLED else {"enabled": False},
         },
         "storage": {
             "path": s.store.path,
@@ -299,6 +304,135 @@ def api_summary(request: Request, period: str = "day", start: str = "",
         "today": datetime.now().strftime("%Y-%m-%d"),
         "now": time.time(),
     }
+
+
+def _resolve_app(s: Service, ip: str) -> dict:
+    """把 IP 解析成应用身份，并带上手动别名标记。"""
+    if not cfg.APP_TRAFFIC_ENABLED:
+        return {"name": ip, "kind": "unknown", "image": "", "custom": False}
+    info = s.identity.resolve(ip)
+    alias = s.store.get_alias(ip)
+    info["custom"] = bool(alias)
+    return info
+
+
+@app.get("/api/apps")
+def api_apps(request: Request, scope: str = "all", days: int = 1):
+    """应用流量排行：按本机侧 IP 聚合累计 + 实时速率 + 身份名称。"""
+    s = svc(request)
+    s.flush_now()
+    scope = scope if scope in SCOPES else "all"
+    days = max(1, min(int(days), cfg.APP_HISTORY_DAYS))
+    since_day = (date.today() - timedelta(days=days - 1)).isoformat()
+    rates = s.table.app_rates() if cfg.APP_TRAFFIC_ENABLED else {}
+    rows = s.store.app_apps(since_day, "all" if scope == "wan" else scope) if cfg.APP_TRAFFIC_ENABLED else []
+
+    # scope=wan 口径：wan = 全部 - 内网。需要分别取两套数据相减。
+    if scope == "wan":
+        wan_rows = s.store.app_apps(since_day, "wan")
+        rows = wan_rows
+    apps = []
+    for r in rows:
+        ip = r["ip"]
+        ident = _resolve_app(s, ip)
+        rate = rates.get(ip, {"in": 0.0, "out": 0.0})
+        apps.append({
+            "ip": ip,
+            "name": ident["name"],
+            "kind": ident["kind"],
+            "image": ident.get("image", ""),
+            "custom": ident.get("custom", False),
+            "bytes_in": r["bytes_in"],
+            "bytes_out": r["bytes_out"],
+            "bytes_total": r["bytes_total"],
+            "pkts": r["pkts"],
+            "peers": r["peers"],
+            "last_seen": r["last_seen"],
+            "rate_in": rate["in"],
+            "rate_out": rate["out"],
+        })
+    return {
+        "apps": apps,
+        "days": days,
+        "scope": scope,
+        "identity": s.identity.status() if cfg.APP_TRAFFIC_ENABLED else {"enabled": False},
+        "aliases": s.store.list_aliases() if cfg.APP_TRAFFIC_ENABLED else [],
+        "history_days": cfg.APP_HISTORY_DAYS,
+        "now": time.time(),
+    }
+
+
+@app.get("/api/app-detail")
+def api_app_detail(request: Request, ip: str = "", scope: str = "all",
+                   direction: str = "all", days: int = 1, q: str = "", limit: int = 200):
+    """某应用的 IP 对明细：对端 + 端口 + 协议 + 方向 + 累计字节。"""
+    s = svc(request)
+    s.flush_now()
+    scope = scope if scope in SCOPES else "all"
+    direction = direction if direction in ("inbound", "outbound") else "all"
+    days = max(1, min(int(days), cfg.APP_HISTORY_DAYS))
+    since_day = (date.today() - timedelta(days=days - 1)).isoformat()
+    rows = s.store.app_peers(ip, since_day, "all" if scope == "wan" else scope,
+                             limit=limit, direction=direction, q=q) if ip and cfg.APP_TRAFFIC_ENABLED else []
+    if scope == "wan":
+        rows = s.store.app_peers(ip, since_day, "wan", limit=limit, direction=direction, q=q) if ip else []
+    peers = []
+    for r in rows:
+        peer_ident = _resolve_app(s, r["peer_ip"])
+        peers.append({
+            "peer_ip": r["peer_ip"],
+            "peer_name": peer_ident["name"],
+            "peer_kind": peer_ident["kind"],
+            "proto": r["proto"],
+            "port": r["port"],
+            "service": service_of(r["port"]) if r["proto"] != "icmp" else "ICMP",
+            "direction": r["direction"],
+            "scope": r["scope"],
+            "bytes": r["bytes"],
+            "pkts": r["pkts"],
+            "last_seen": r["last_seen"],
+        })
+    return {
+        "ip": ip,
+        "app": _resolve_app(s, ip) if ip else {"name": "", "kind": "unknown"},
+        "peers": peers,
+        "scope": scope,
+        "days": days,
+        "now": time.time(),
+    }
+
+
+@app.get("/api/app-history")
+def api_app_history(request: Request, ip: str = "", scope: str = "all", days: int = 7):
+    """应用流量按自然天的历史，用于 7 天曲线；ip 为空表示全部应用合计。"""
+    s = svc(request)
+    scope = scope if scope in SCOPES else "all"
+    days = max(1, min(int(days), cfg.APP_HISTORY_DAYS))
+    since_day = (date.today() - timedelta(days=days - 1)).isoformat()
+    rows = s.store.app_history(since_day, "all" if scope == "wan" else scope, ip) if cfg.APP_TRAFFIC_ENABLED else []
+    if scope == "wan":
+        rows = s.store.app_history(since_day, "wan", ip)
+    return {"rows": rows, "ip": ip, "scope": scope, "days": days,
+            "history_days": cfg.APP_HISTORY_DAYS}
+
+
+@app.post("/api/alias")
+def api_set_alias(request: Request, payload: dict = Body(...)):
+    """设置/修改手动别名。body: {ip, name, note?}"""
+    s = svc(request)
+    ip = str(payload.get("ip") or "").strip()
+    name = str(payload.get("name") or "").strip()
+    if not ip or not name:
+        return JSONResponse(status_code=400, content={"error": "ip 和 name 不能为空"})
+    s.set_alias(ip, name, str(payload.get("note") or ""))
+    return {"ok": True, "ip": ip, "name": name}
+
+
+@app.delete("/api/alias")
+def api_delete_alias(request: Request, ip: str = ""):
+    s = svc(request)
+    s.delete_alias(ip)
+    return {"ok": True, "ip": ip}
 
 
 @app.get("/api/export.csv")

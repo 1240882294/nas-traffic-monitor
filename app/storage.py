@@ -81,6 +81,32 @@ CREATE TABLE IF NOT EXISTS daily_stats (
     updated  REAL
 );
 
+-- 应用流量账本：按“本机侧 IP + 对端 IP + 端口 + 协议 + 方向”按天聚合，
+-- 滚动保留 APP_HISTORY_DAYS 天；名称在展示时再解析，改名后历史同步生效。
+CREATE TABLE IF NOT EXISTS app_ledger (
+    day        TEXT NOT NULL,
+    local_ip   TEXT NOT NULL,
+    peer_ip    TEXT NOT NULL,
+    proto      TEXT NOT NULL,
+    port       INTEGER NOT NULL DEFAULT 0,
+    direction  TEXT NOT NULL DEFAULT 'outbound',
+    scope      TEXT NOT NULL DEFAULT 'wan',
+    bytes      INTEGER NOT NULL DEFAULT 0,
+    pkts       INTEGER NOT NULL DEFAULT 0,
+    last_seen  REAL,
+    PRIMARY KEY (day, local_ip, peer_ip, proto, port, direction, scope)
+);
+CREATE INDEX IF NOT EXISTS idx_app_ledger_day ON app_ledger(day);
+CREATE INDEX IF NOT EXISTS idx_app_ledger_local ON app_ledger(local_ip, day);
+
+-- 用户手动别名：把任意 IP 命名成“容器名/应用名”，覆盖自动识别结果
+CREATE TABLE IF NOT EXISTS aliases (
+    ip       TEXT PRIMARY KEY,
+    name     TEXT NOT NULL,
+    note     TEXT,
+    updated  REAL
+);
+
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 
 CREATE TABLE IF NOT EXISTS geo (
@@ -228,6 +254,114 @@ class Store:
                 rows,
             )
             self._add_daily(rows)
+            self.conn.commit()
+
+    # -------------------------------------------------------------- 应用账本
+    def add_app_ledger(self, rows: list[tuple]) -> None:
+        """写入应用账本增量。每行：(day, local, peer, proto, port, dir, scope, bytes, pkts, ts)。"""
+        if not rows:
+            return
+        with self.lock:
+            self.conn.executemany(
+                """INSERT INTO app_ledger
+                   (day, local_ip, peer_ip, proto, port, direction, scope, bytes, pkts, last_seen)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(day, local_ip, peer_ip, proto, port, direction, scope) DO UPDATE SET
+                     bytes=bytes+excluded.bytes, pkts=pkts+excluded.pkts,
+                     last_seen=excluded.last_seen""",
+                rows,
+            )
+            self.conn.commit()
+
+    def app_apps(self, since_day: str, scope: str = "all") -> list[dict]:
+        """按本机侧 IP 汇总应用排行（名称在 service 层解析）。"""
+        where = ["day >= ?"]
+        args: list = [since_day]
+        if scope in ("lan", "wan"):
+            where.append("scope = ?")
+            args.append(scope)
+        sql = f"""SELECT local_ip AS ip,
+                         SUM(CASE WHEN direction='inbound' THEN bytes ELSE 0 END) AS bytes_in,
+                         SUM(CASE WHEN direction='outbound' THEN bytes ELSE 0 END) AS bytes_out,
+                         SUM(bytes) AS bytes_total,
+                         SUM(pkts) AS pkts,
+                         COUNT(DISTINCT peer_ip) AS peers,
+                         MAX(last_seen) AS last_seen
+                  FROM app_ledger WHERE {' AND '.join(where)}
+                  GROUP BY local_ip ORDER BY bytes_total DESC"""
+        with self.lock:
+            rows = self.conn.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
+
+    def app_peers(self, local_ip: str, since_day: str, scope: str = "all",
+                  limit: int = 200, direction: str = "all", q: str = "") -> list[dict]:
+        """某应用的 IP 对明细：对端 + 端口 + 协议 + 方向 + 累计字节。"""
+        where = ["local_ip = ?", "day >= ?"]
+        args: list = [local_ip, since_day]
+        if scope in ("lan", "wan"):
+            where.append("scope = ?")
+            args.append(scope)
+        if direction in ("inbound", "outbound"):
+            where.append("direction = ?")
+            args.append(direction)
+        if q:
+            where.append("(peer_ip LIKE ? OR CAST(port AS TEXT) LIKE ?)")
+            args.extend([f"%{q.strip()}%"] * 2)
+        sql = f"""SELECT peer_ip, proto, port, direction, scope,
+                         SUM(bytes) AS bytes, SUM(pkts) AS pkts, MAX(last_seen) AS last_seen
+                  FROM app_ledger WHERE {' AND '.join(where)}
+                  GROUP BY peer_ip, proto, port, direction, scope
+                  ORDER BY bytes DESC LIMIT ?"""
+        args.append(max(1, min(int(limit), 2000)))
+        with self.lock:
+            rows = self.conn.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
+
+    def app_history(self, since_day: str, scope: str = "all",
+                    local_ip: str = "") -> list[dict]:
+        """按自然天的应用流量历史，用于 7 天曲线。"""
+        where = ["day >= ?"]
+        args: list = [since_day]
+        if scope in ("lan", "wan"):
+            where.append("scope = ?")
+            args.append(scope)
+        if local_ip:
+            where.append("local_ip = ?")
+            args.append(local_ip)
+        sql = f"""SELECT day,
+                         SUM(CASE WHEN direction='inbound' THEN bytes ELSE 0 END) AS bytes_in,
+                         SUM(CASE WHEN direction='outbound' THEN bytes ELSE 0 END) AS bytes_out,
+                         SUM(bytes) AS bytes_total
+                  FROM app_ledger WHERE {' AND '.join(where)}
+                  GROUP BY day ORDER BY day"""
+        with self.lock:
+            rows = self.conn.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
+
+    # -------------------------------------------------------------- 别名
+    def get_alias(self, ip: str) -> str:
+        with self.lock:
+            row = self.conn.execute("SELECT name FROM aliases WHERE ip=?", (ip,)).fetchone()
+        return row["name"] if row else ""
+
+    def list_aliases(self) -> list[dict]:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT ip, name, note, updated FROM aliases ORDER BY updated DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    def set_alias(self, ip: str, name: str, note: str = "") -> None:
+        with self.lock:
+            self.conn.execute(
+                """INSERT INTO aliases (ip, name, note, updated) VALUES (?,?,?,?)
+                   ON CONFLICT(ip) DO UPDATE SET name=excluded.name, note=excluded.note,
+                                                updated=excluded.updated""",
+                (ip, name.strip(), (note or "").strip(), time.time()))
+            self.conn.commit()
+
+    def delete_alias(self, ip: str) -> None:
+        with self.lock:
+            self.conn.execute("DELETE FROM aliases WHERE ip=?", (ip,))
             self.conn.commit()
 
     def seed_daily(self, rows: list[tuple[str, str, str, int, int]],
@@ -703,16 +837,18 @@ class Store:
             return len(rows)
 
     def prune(self, now: float | None = None) -> None:
-        """滚动清理：明细 48 小时、汇总 90 天，到点即删，磁盘占用保持恒定。"""
+        """滚动清理：明细 48 小时、汇总 90 天、应用账本 7 天，到点即删，磁盘占用恒定。"""
         now = now or time.time()
         detail_cut = now - cfg.DETAIL_HOURS * 3600
         cutoff_day = (date.today() - timedelta(days=cfg.SUMMARY_DAYS)).isoformat()
+        app_cutoff_day = (date.today() - timedelta(days=cfg.APP_HISTORY_DAYS - 1)).isoformat()
         with self.lock:
             self.conn.execute("DELETE FROM flows WHERE last_seen < ?", (detail_cut,))
             self.conn.execute("DELETE FROM blocked WHERE ts < ?", (detail_cut,))
             self.conn.execute("DELETE FROM series WHERE bucket < ?", (int(detail_cut),))
             self.conn.execute("DELETE FROM daily WHERE day < ?", (cutoff_day,))
             self.conn.execute("DELETE FROM daily_stats WHERE day < ?", (cutoff_day,))
+            self.conn.execute("DELETE FROM app_ledger WHERE day < ?", (app_cutoff_day,))
             self.conn.commit()
             try:
                 # 删除后把 WAL 收回主库，避免 wal 文件长期占着空间不释放

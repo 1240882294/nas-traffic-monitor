@@ -39,6 +39,12 @@
     </div>
   </header>
 
+  <nav class="view-tabs" id="viewTabs">
+    <button data-view="overview" class="on">流量总览</button>
+    <button data-view="apps">应用流量 <span class="vt-sub">按容器 / IP / 端口</span></button>
+  </nav>
+
+  <div id="overviewView">
   <section class="kpis">
     <div class="card kpi">
       <div class="kpi-top"><span class="chip-dot in"></span>入站流量<span class="kpi-range" id="rangeLabel1">近 15 分钟</span></div>
@@ -214,6 +220,80 @@
       <span class="muted">流量为连接生命周期累计值，卡片为所选区间流量 · 点击 IP 可筛选 · 连接与端口明细保留 <b id="footDetail">48</b> 小时</span>
     </div>
   </section>
+  </div><!-- /overviewView -->
+
+  <!-- ============== 应用流量视图 ============== -->
+  <div id="appsView" hidden>
+    <section class="app-banner">
+      <div class="ab-title">
+        <h2>应用流量账本</h2>
+        <p class="muted">按 Docker 容器 / NAS 自身 / IP 对统计，含实时速度与累计收发，只记入站与出站方向</p>
+      </div>
+      <div class="ab-tools">
+        <div class="seg small" id="appScopeSeg">
+          <button data-scope="all" class="on">全部网络</button>
+          <button data-scope="lan">内网</button>
+          <button data-scope="wan">公网</button>
+        </div>
+        <div class="seg small" id="appDaysSeg">
+          <button data-days="1" class="on">今日</button>
+          <button data-days="7">近 7 天</button>
+        </div>
+      </div>
+    </section>
+
+    <div class="app-identity-bar" id="appIdentityBar"></div>
+
+    <section class="app-layout">
+      <div class="card app-list-card">
+        <div class="card-head">
+          <div><h2>应用排行</h2><p class="muted">点选应用查看它的 IP 对明细</p></div>
+          <span class="badge" id="appCount">0 个应用</span>
+        </div>
+        <div class="app-list" id="appList"><div class="empty small">正在加载应用流量…</div></div>
+      </div>
+
+      <div class="app-right">
+        <div class="card app-detail-card">
+          <div class="card-head">
+            <div><h2 id="appDetailTitle">IP 对实时明细</h2><p class="muted" id="appDetailSub">选择一个应用</p></div>
+            <div class="seg small" id="appDirSeg">
+              <button data-dir="all" class="on">双向</button>
+              <button data-dir="inbound">入站</button>
+              <button data-dir="outbound">出站</button>
+            </div>
+          </div>
+          <div class="table-wrap app-peer-wrap">
+            <table class="flow-table" id="appPeerTable">
+              <thead><tr>
+                <th>本机侧</th><th>对端 IP / 名称</th><th>端口·服务</th>
+                <th>协议</th><th>方向</th><th class="num">累计收发</th><th>最后活动</th>
+              </tr></thead>
+              <tbody id="appPeerBody"><tr><td colspan="7"><div class="empty small">点选左侧应用查看明细</div></td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card app-history-card">
+          <div class="card-head">
+            <div><h2>流量历史</h2><p class="muted" id="appHistSub">按自然天滚动，保留 7 天自动覆盖</p></div>
+            <span class="legend-inline"><i class="line in"></i>入站 <i class="line out"></i>出站</span>
+          </div>
+          <div class="chart-wrap app-hist-wrap">
+            <canvas id="appHistCanvas"></canvas>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card alias-card">
+      <div class="card-head">
+        <div><h2>名称管理</h2><p class="muted">识别不到的容器或任意 IP，可手动命名；改名后历史记录同步生效</p></div>
+        <button class="btn ghost small" id="aliasAddBtn">+ 添加别名</button>
+      </div>
+      <div class="alias-list" id="aliasList"><div class="empty small">暂无手动别名</div></div>
+    </section>
+  </div>
 
   <footer class="foot">
     <span>NAS 流量哨兵 <b id="ver">v1.0</b> · 被动抓包，不改变任何网络行为</span>

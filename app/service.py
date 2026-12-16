@@ -10,6 +10,7 @@ from . import config as cfg
 from .capture import Sniffer
 from .flows import FlowTable
 from .geoip import GeoResolver
+from .identity import IdentityResolver
 from .logwatch import LogWatcher
 from .netinfo import LocalNetworks
 from .storage import Store
@@ -21,11 +22,25 @@ class Service:
     def __init__(self) -> None:
         self.local = LocalNetworks(cfg.extra_nets())
         self.store = Store()
-        self.table = FlowTable(self.local, on_blocked=self.store.add_blocked)
+        # 应用身份识别：docker.sock 自动识别容器 + 手动别名覆盖
+        self.identity = IdentityResolver(
+            self.local,
+            docker_sock=cfg.DOCKER_SOCKET,
+            docker_enabled=bool(cfg.DOCKER_DISCOVERY and cfg.APP_TRAFFIC_ENABLED),
+            alias_getter=self.store.get_alias,
+        )
+        self.identity.refresh(force=True)
+        self.table = FlowTable(self.local, on_blocked=self.store.add_blocked,
+                               identity=self.identity if cfg.APP_TRAFFIC_ENABLED else None)
 
         ifaces = cfg.CAPTURE_IFACES
         if not ifaces or ifaces == ["auto"]:
             ifaces = self.local.primary_ifaces()
+        # 应用账本需要看到容器网桥流量：把 docker0 / br- 等网桥口一并抓上
+        if cfg.APP_TRAFFIC_ENABLED and cfg.DOCKER_DISCOVERY:
+            for br in self._docker_bridges():
+                if br not in ifaces:
+                    ifaces = ifaces + [br]
         self.ifaces = ifaces
         self.sniffer = Sniffer(ifaces, self.table, self.local)
         self.logwatch = LogWatcher(cfg.IPTABLES_LOG, self.store.add_blocked, self.local.is_local)
@@ -34,6 +49,19 @@ class Service:
         self.hostname = cfg.NODE_NAME or socket.gethostname()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
+
+    @staticmethod
+    def _docker_bridges() -> list[str]:
+        """发现 docker0 / br-xxxx 网桥接口，用于看到容器真实 IP。"""
+        found: list[str] = []
+        try:
+            import os
+            for name in os.listdir("/sys/class/net"):
+                if name == "docker0" or name.startswith("br-"):
+                    found.append(name)
+        except OSError:
+            pass
+        return found
 
     # ------------------------------------------------------------------ 启动
     def start(self) -> None:
@@ -95,41 +123,57 @@ class Service:
         t.start()
         self._threads.append(t)
 
+    def _drain(self) -> None:
+        """把内存里的连接/序列/应用账本增量落到数据库。"""
+        rows = self.table.take_dirty()
+        if rows:
+            self.store.upsert_flows(rows)
+        series = self.table.take_series()
+        if series:
+            self.store.add_series(series)
+        if cfg.APP_TRAFFIC_ENABLED:
+            ledger = self.table.take_app_ledger()
+            if ledger:
+                self.store.add_app_ledger(ledger)
+
     def _flush_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                rows = self.table.take_dirty()
-                if rows:
-                    self.store.upsert_flows(rows)
-                series = self.table.take_series()
-                if series:
-                    self.store.add_series(series)
+                self._drain()
             except Exception as exc:  # 数据库写失败不能让采集停掉
                 log.warning("flush failed: %s", exc)
             self._stop.wait(2.0)
 
     def _maint_loop(self) -> None:
         last_prune = 0.0
+        last_identity = 0.0
         while not self._stop.is_set():
             try:
                 self.table.maintenance()
-                if time.time() - last_prune > 600:
+                now = time.time()
+                if cfg.APP_TRAFFIC_ENABLED and now - last_identity > 30:
+                    self.identity.refresh()
+                    last_identity = now
+                if now - last_prune > 600:
                     self.store.prune()
-                    last_prune = time.time()
+                    last_prune = now
             except Exception as exc:
                 log.warning("maintenance failed: %s", exc)
             self._stop.wait(1.0)
 
     def flush_now(self) -> None:
         try:
-            rows = self.table.take_dirty()
-            if rows:
-                self.store.upsert_flows(rows)
-            series = self.table.take_series()
-            if series:
-                self.store.add_series(series)
+            self._drain()
         except Exception as exc:
             log.warning("flush failed: %s", exc)
+
+    def set_alias(self, ip: str, name: str, note: str = "") -> None:
+        self.store.set_alias(ip, name, note)
+        self.identity.invalidate_aliases()
+
+    def delete_alias(self, ip: str) -> None:
+        self.store.delete_alias(ip)
+        self.identity.invalidate_aliases()
 
     # -------------------------------------------------------------- 归属地
     def _geo_persist(self, item: dict) -> None:

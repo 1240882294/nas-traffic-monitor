@@ -456,6 +456,75 @@ def test_geo():
         print("  · 跳过 IPv6 库测试（未找到 zxipv6wry.db）")
 
 
+def test_app_traffic():
+    print("\n[12] 应用流量账本与身份识别")
+    import tempfile as _tf
+    from app.storage import Store as _Store
+    from app.identity import IdentityResolver
+
+    # --- 身份识别：手动别名 > NAS 自身 > 容器 > 未知 ---
+    class _Local:
+        _ips = {"192.168.1.10", "127.0.0.1"}
+        def is_local(self, ip):
+            return ip in self._ips or ip.startswith("192.168.1.")
+
+    aliases = {"8.8.8.8": "谷歌DNS"}
+    idn = IdentityResolver(_Local(), docker_sock="/nonexistent.sock",
+                           docker_enabled=False, alias_getter=lambda ip: aliases.get(ip, ""))
+    idn.refresh(force=True)
+    check("手动别名优先", idn.resolve("8.8.8.8")["name"] == "谷歌DNS"
+          and idn.resolve("8.8.8.8")["kind"] == "alias", "")
+    check("本机 IP 识别为 NAS 自身", idn.resolve("192.168.1.10")["kind"] == "nas", "")
+    check("未知 IP 回退为 IP 本身", idn.resolve("1.2.3.4")["name"] == "1.2.3.4", "")
+
+    # --- 应用账本方向判定（复用 FlowTable，注入容器身份）---
+    from app.flows import FlowTable
+    class _ContainerId:
+        def is_container_ip(self, ip):
+            return ip == "172.17.0.5"
+    tbl = FlowTable(_Local(), identity=_ContainerId())
+    base = 1700000000.0
+    # 出站：NAS → 公网
+    tbl._account_app(base, "tcp", "192.168.1.10", "8.8.8.8", 51000, 443, 1000,
+                     True, False, "wan")
+    # 入站：公网 → NAS
+    tbl._account_app(base, "tcp", "8.8.8.8", "192.168.1.10", 443, 51000, 500,
+                     False, True, "wan")
+    # 容器出站
+    tbl._account_app(base, "udp", "172.17.0.5", "1.1.1.1", 40000, 53, 200,
+                     False, False, "wan")
+    by_key = tbl.app_ledger
+    check("出站账本按目的端口记账",
+          by_key.get(("192.168.1.10", "8.8.8.8", "tcp", 443, "outbound", "wan")) == [1000, 1], "")
+    check("入站账本按源端口记账",
+          by_key.get(("192.168.1.10", "8.8.8.8", "tcp", 51000, "inbound", "wan")) == [500, 1], "")
+    check("容器 IP 识别为本机侧",
+          by_key.get(("172.17.0.5", "1.1.1.1", "udp", 53, "outbound", "wan")) == [200, 1], "")
+
+    # --- 账本落库 + 按自然天查询 ---
+    st = _Store(os.path.join(_tf.mkdtemp(), "app.db"))
+    rows = tbl.take_app_ledger()
+    check("账本取出后内存清空", rows and not tbl.app_ledger, "")
+    st.add_app_ledger(rows)
+    apps = st.app_apps("2023-11-01")
+    check("应用排行按本机 IP 汇总", len(apps) == 2
+          and any(a["ip"] == "192.168.1.10" for a in apps), str(apps))
+    peers = st.app_peers("192.168.1.10", "2023-11-01")
+    check("IP 对明细含端口与方向", len(peers) == 2
+          and all(p["port"] in (443, 51000) for p in peers), str(peers))
+    hist = st.app_history("2023-11-01")
+    check("历史按天聚合", len(hist) == 1 and hist[0]["bytes_total"] == 1700, str(hist))
+
+    # --- 别名 CRUD ---
+    st.set_alias("172.17.0.5", "Jellyfin", "影音容器")
+    check("别名写入", st.get_alias("172.17.0.5") == "Jellyfin", "")
+    st.set_alias("172.17.0.5", "Jellyfin2")
+    check("别名覆盖更新", st.get_alias("172.17.0.5") == "Jellyfin2", "")
+    st.delete_alias("172.17.0.5")
+    check("别名删除", st.get_alias("172.17.0.5") == "", "")
+    st.close()
+
+
 if __name__ == "__main__":
     test_parse()
     test_handshake()
@@ -468,5 +537,6 @@ if __name__ == "__main__":
     test_summary()
     test_migrate()
     test_geo()
+    test_app_traffic()
     print(f"\n结果：{PASS} 通过，{FAIL} 失败")
     sys.exit(1 if FAIL else 0)

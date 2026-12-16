@@ -130,14 +130,20 @@ class FlowTable:
 
     MAX_BUCKETS = 6 * 3600 // 10  # 10 秒粒度保留 6 小时
 
-    def __init__(self, local_nets, on_blocked=None):
+    def __init__(self, local_nets, on_blocked=None, identity=None):
         self.lock = threading.RLock()
         self.local = local_nets
         self.on_blocked = on_blocked
+        self.identity = identity  # 应用身份识别（可选，未加载时按 IP 展示）
         self.flows: dict[str, Flow] = {}
         self.traffic: dict[int, dict[tuple[str, str], list[int]]] = {}
         self.per_sec: dict[int, list[int]] = {}
         self.pending_series: dict[tuple[int, str, str], list[int]] = {}
+        # 应用账本：键 (local_ip, peer_ip, proto, port, direction, scope) -> [bytes, pkts]
+        # 与连接表正交，按 IP 对维度累计，落库线程定期取出写入 app_ledger。
+        self.app_ledger: dict[tuple, list[int]] = {}
+        # 应用实时速率：sec -> (local_ip, direction) -> bytes，用于按应用看每秒速度
+        self.app_per_sec: dict[int, dict[tuple[str, str], int]] = {}
         self.total_in = 0
         self.total_out = 0
         self.total_pkts = 0
@@ -174,6 +180,33 @@ class FlowTable:
             else:
                 self._advance(flow, ts, proto, flags, icmp_type)
             self._account(flow, ts, proto, size, src_local, dst_local)
+            # 应用账本：按“本机侧 IP / 对端 IP / 端口 / 协议 / 方向 / 作用域”聚合
+            if cfg.APP_TRAFFIC_ENABLED:
+                self._account_app(ts, proto, src, dst, sport, dport, size,
+                                  src_local, dst_local, scope)
+
+    def _local_peer(self, src: str, dst: str,
+                    src_local: bool, dst_local: bool) -> tuple[str, str, str]:
+        """判定应用账本的 (本机侧IP, 对端IP, 方向)。
+
+        容器网桥抓包时，容器 IP 不在本机网段集合里，需要用 identity 识别成“本机侧”。
+        返回 (local_ip, peer_ip, direction)；无法判定时 peer 为空。
+        """
+        src_self = src_local or (self.identity and self.identity.is_container_ip(src))
+        dst_self = dst_local or (self.identity and self.identity.is_container_ip(dst))
+        if src_self and not dst_self:
+            return src, dst, "outbound"
+        if dst_self and not src_self:
+            return dst, src, "inbound"
+        if src_self and dst_self:
+            # 两端都属本机侧（本机↔容器、或同网段互访）：以网卡侧为 local。
+            # 优先取非容器的那个作为 local（通常是 NAS 物理口 IP）。
+            if self.identity and self.identity.is_container_ip(src) and not self.identity.is_container_ip(dst):
+                return dst, src, "inbound"
+            if self.identity and self.identity.is_container_ip(dst) and not self.identity.is_container_ip(src):
+                return src, dst, "outbound"
+            return dst, src, "inbound"
+        return "", "", ""
 
     def _lookup(self, proto, src, sport, dst, dport) -> Flow | None:
         f = self.flows.get((proto, src, sport, dst, dport))
@@ -279,6 +312,29 @@ class FlowTable:
                 cell[0] += size
                 cell[1] += 1
 
+    def _account_app(self, ts: float, proto: str, src: str, dst: str,
+                     sport: int, dport: int, size: int,
+                     src_local: bool, dst_local: bool, scope: str) -> None:
+        """按 IP 对维度累计应用账本（内存增量，落库线程定期取出）。"""
+        local, peer, direction = self._local_peer(src, dst, src_local, dst_local)
+        if not peer:
+            return
+        # 端口取“服务端口”：无论进出，有业务含义的都是目的端口
+        # （出站=NAS 访问的公网服务端口，入站=NAS 监听的服务端口，如 443/80）
+        port = dport
+        key = (local, peer, proto, int(port or 0), direction, scope)
+        cell = self.app_ledger.get(key)
+        if cell is None:
+            self.app_ledger[key] = [size, 1]
+        else:
+            cell[0] += size
+            cell[1] += 1
+
+        sec = int(ts)
+        slot = self.app_per_sec.setdefault(sec, {})
+        rkey = (local, direction)
+        slot[rkey] = slot.get(rkey, 0) + size
+
     def _bump(self, bucket: int, direction: str, proto: str, size: int) -> None:
         per_dir = self.traffic.get(bucket)
         if per_dir is None:
@@ -362,6 +418,8 @@ class FlowTable:
                 self.traffic.pop(bucket, None)
             for sec in [s for s in self.per_sec if s < int(now) - 120]:
                 self.per_sec.pop(sec, None)
+            for sec in [s for s in self.app_per_sec if s < int(now) - 120]:
+                self.app_per_sec.pop(sec, None)
             if len(self.pending_series) > 5000:
                 self.pending_series.clear()
 
@@ -399,6 +457,38 @@ class FlowTable:
             rows = [(b, d, p, v[0], v[1]) for (b, d, p), v in self.pending_series.items()]
             self.pending_series.clear()
             return rows
+
+    def take_app_ledger(self) -> list[tuple]:
+        """取出应用账本增量，转成落库行 (day, local, peer, proto, port, dir, scope, bytes, pkts, ts)。"""
+        import time as _time
+        from datetime import datetime as _dt
+        with self.lock:
+            if not self.app_ledger:
+                return []
+            day = _dt.fromtimestamp(_time.time()).strftime("%Y-%m-%d")
+            now = _time.time()
+            rows = [(day, k[0], k[1], k[2], k[3], k[4], k[5], v[0], v[1], now)
+                    for k, v in self.app_ledger.items()]
+            self.app_ledger.clear()
+            return rows
+
+    def app_rates(self, window: float = 6.0) -> dict[str, dict]:
+        """按本机侧 IP 返回实时速率 {ip: {in: B/s, out: B/s}}。"""
+        now = int(__import__("time").time())
+        start = now - int(window) + 1
+        out: dict[str, dict] = {}
+        with self.lock:
+            for sec in range(start, now + 1):
+                slot = self.app_per_sec.get(sec)
+                if not slot:
+                    continue
+                for (ip, direction), nbytes in slot.items():
+                    cell = out.setdefault(ip, {"in": 0.0, "out": 0.0})
+                    cell["out" if direction == "outbound" else "in"] += nbytes
+        for ip in out:
+            out[ip]["in"] /= window
+            out[ip]["out"] /= window
+        return out
 
     def prime(self, bucket: int, direction: str, nbytes: int) -> None:
         """用历史分钟数据预热内存趋势，重启后界面不会瞬间空白。"""

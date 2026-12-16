@@ -72,6 +72,15 @@ DETAIL_HOURS = _env_int("DETAIL_HOURS", 48)
 # 更早的一天会被自动覆盖，磁盘占用恒定不会一直涨。
 SUMMARY_DAYS = _env_int("SUMMARY_DAYS", 90)
 
+# ---- 应用流量账本 ---------------------------------------------------------
+# 是否开启按“应用/容器/IP 对”的细粒度流量账本
+APP_TRAFFIC_ENABLED = _env_bool("APP_TRAFFIC_ENABLED", True)
+# 应用账本保留天数：按自然天滚动，保留今天往前 N 天，第 N+1 天自动覆盖，默认 7 天
+APP_HISTORY_DAYS = _env_int("APP_HISTORY_DAYS", 7)
+# docker.sock 路径：挂载后自动识别每个容器的 IP→名称；识别不到的可在界面手动改名
+DOCKER_SOCKET = _env("DOCKER_SOCKET", "/var/run/docker.sock")
+DOCKER_DISCOVERY = _env_bool("DOCKER_DISCOVERY", True)
+
 # 兼容 1.3 及更早版本的 RETENTION_DAYS / BLOCK_RETENTION_DAYS / SERIES_RETENTION_DAYS：
 # 旧 .env 不改也能启动，取值折算成小时（最多按 48 小时算的上限不强制）。
 if "DETAIL_HOURS" not in os.environ:

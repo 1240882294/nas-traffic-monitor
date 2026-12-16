@@ -32,11 +32,17 @@ services:
       WAN_PUBLIC_ONLY: ${WAN_PUBLIC_ONLY:-1}
       DETAIL_HOURS: ${DETAIL_HOURS:-48}
       SUMMARY_DAYS: ${SUMMARY_DAYS:-90}
+      APP_TRAFFIC_ENABLED: ${APP_TRAFFIC_ENABLED:-1}
+      APP_HISTORY_DAYS: ${APP_HISTORY_DAYS:-7}
+      DOCKER_DISCOVERY: ${DOCKER_DISCOVERY:-1}
+      DOCKER_SOCKET: ${DOCKER_SOCKET:-/var/run/docker.sock}
       SEED_DEMO: ${SEED_DEMO:-0}
       IPTABLES_LOG: /var/log/iptables.log
 
     volumes:
       - ${DATA_DIR:-./data}:/data
+      # 自动识别 Docker 容器名；不需要可删掉此行，改为在界面手动命名
+      - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
       # - /var/log/iptables.log:/var/log/iptables.log:ro
 
     ulimits:
